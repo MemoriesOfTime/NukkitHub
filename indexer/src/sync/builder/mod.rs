@@ -946,6 +946,8 @@ fn is_auxiliary_jar(stem: &str) -> bool {
         .any(|token| tokens.iter().any(|part| part == token))
 }
 
+const PREFIXED_PLUGIN_JAR_SCORE: u8 = 3;
+
 /// primary 的分层:本模块标识 > primary_target > 精确的插件/仓库名 >
 /// 带前缀的插件/仓库名 > 其它目标。同分时保留 release 资产顺序
 /// (与旧版“第一个文件”行为一致),不按体积猜。
@@ -970,7 +972,7 @@ fn jar_primary_score(
         return 4;
     }
     if jar_name_matches(stem, plugin_name) || jar_name_matches(stem, repo_name) {
-        return 3;
+        return PREFIXED_PLUGIN_JAR_SCORE;
     }
     if !targets.is_empty() && jar_matches_tokens(stem, &target_jar_tokens(&targets[1..])) {
         return 2;
@@ -1134,6 +1136,19 @@ fn release_version_files(
             primary = index;
             primary_score = score;
         }
+    }
+
+    // MOT 条目里,同名同版本的普通 jar 优先于明确标记为 NKX 的变体。
+    // 只处理插件名前缀同分的情况,不覆盖模块/目标明确匹配,也不隐藏 NKX 下载。
+    if primary_score == PREFIXED_PLUGIN_JAR_SCORE
+        && targets.first().is_some_and(|target| target == "nkmot")
+        && let Some((stem, suffix)) = jar_stem(&selected[primary].name).rsplit_once('-')
+        && (suffix.eq_ignore_ascii_case("nkx") || suffix.eq_ignore_ascii_case("nukkitx"))
+        && let Some(sibling) = selected
+            .iter()
+            .position(|asset| jar_stem(&asset.name).eq_ignore_ascii_case(stem))
+    {
+        primary = sibling;
     }
 
     // 有其它平台产物被剔除、剩下的又全是引擎/依赖 jar,且没有任何文件能与
@@ -2386,6 +2401,75 @@ mod tests {
         assert_eq!(files.len(), 2);
         assert_eq!(files[0].filename, "Whitelister-1.4.3-Nukkit.jar");
         assert!(files[0].primary);
+    }
+
+    #[test]
+    fn mot_release_prefers_plain_rsnpc_jar_in_both_asset_orders() {
+        let mot = ("RsNPC-2.5.2.jar", 10);
+        let nkx = ("RsNPC-2.5.2-NKX.jar", 20);
+
+        for assets in [[nkx, mot], [mot, nkx]] {
+            let files = release_version_files(
+                &release_with_assets("v2.5.2", &assets),
+                "RsNPC",
+                "RsNPC",
+                "src/main/resources/plugin.yml",
+                &["nkmot".to_string()],
+            );
+
+            assert_eq!(files.len(), 2);
+            assert_eq!(files[0].filename, mot.0);
+            assert!(files[0].primary);
+            assert_eq!(files[1].filename, nkx.0);
+            assert!(!files[1].primary);
+        }
+    }
+
+    #[test]
+    fn release_prefers_jar_explicitly_matching_its_primary_target() {
+        let release = release_with_assets(
+            "v2.5.2",
+            &[
+                ("RsNPC-2.5.2.jar", 10),
+                ("RsNPC-2.5.2-NKX.jar", 20),
+                ("RsNPC-2.5.2-Nukkit-MOT.jar", 30),
+            ],
+        );
+
+        for (target, primary) in [
+            ("nkmot", "RsNPC-2.5.2-Nukkit-MOT.jar"),
+            ("nkx", "RsNPC-2.5.2-NKX.jar"),
+        ] {
+            let files = release_version_files(
+                &release,
+                "RsNPC",
+                "RsNPC",
+                "src/main/resources/plugin.yml",
+                &[target.to_string()],
+            );
+
+            assert_eq!(files.len(), 3);
+            assert_eq!(files[0].filename, primary);
+            assert_eq!(files.iter().filter(|file| file.primary).count(), 1);
+        }
+    }
+
+    #[test]
+    fn mot_release_keeps_asset_order_without_exact_plain_sibling() {
+        let nkx = ("RsNPC-2.5.2-NKX.jar", 20);
+        for assets in [vec![nkx], vec![nkx, ("RsNPC-2.5.1.jar", 10)]] {
+            let files = release_version_files(
+                &release_with_assets("v2.5.2", &assets),
+                "RsNPC",
+                "RsNPC",
+                "src/main/resources/plugin.yml",
+                &["nkmot".to_string()],
+            );
+
+            assert_eq!(files.len(), assets.len());
+            assert_eq!(files[0].filename, nkx.0);
+            assert!(files[0].primary);
+        }
     }
 
     #[test]
