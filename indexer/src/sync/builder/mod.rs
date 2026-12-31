@@ -1,12 +1,14 @@
 mod image;
 mod link;
 
-use crate::github::{Contributor, GitTreeEntry, Release, ReleaseAsset, Repository, client};
+use crate::github::{Contributor, GitTreeEntry, Release, Repository, client};
 use crate::jenkins::{JenkinsBuildInfo, artifact_url};
 use crate::plugin::{
     Author, Dependency, GalleryItem, License, Links, Plugin, Version, VersionFile,
 };
+use regex::Regex;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::sync::LazyLock;
 use tracing::debug;
 
 fn parse_timestamp(iso_string: &str) -> u64 {
@@ -59,25 +61,10 @@ pub const TARGET_IDS: &[&str] = &["nkx", "nkmot", "pnx", "lumi"];
 
 const MANIFEST_FILENAMES: &[&str] = &["plugin.yml", "powernukkitx.yml", "nukkit.yml"];
 
-#[derive(Debug, Clone, Copy)]
-pub struct BuildOptions {
-    pub allow_ai_categories: bool,
-}
-
-impl BuildOptions {
-    pub fn without_ai_categories() -> Self {
-        Self {
-            allow_ai_categories: false,
-        }
-    }
-}
-
-impl Default for BuildOptions {
-    fn default() -> Self {
-        Self {
-            allow_ai_categories: true,
-        }
-    }
+#[derive(Default)]
+pub(crate) struct BuildOptions<'a> {
+    pub prefetched_tree: Option<Vec<GitTreeEntry>>,
+    pub updating: Option<&'a Plugin>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -297,6 +284,19 @@ fn find_build_file_paths<'a>(tree: &'a [GitTreeEntry], plugin_yml_path: &str) ->
         for name in &build_names {
             expected.push(format!("{}/{}", module_key, name));
         }
+        // 嵌套子模块的中间父级构建脚本(如 platforms/nukkit 对应的 platforms/build.gradle),
+        // 供父级统一声明依赖时回退检测使用
+        let segments: Vec<&str> = module_key.split('/').collect();
+        let mut parent_prefix = String::new();
+        for segment in &segments[..segments.len().saturating_sub(1)] {
+            if !parent_prefix.is_empty() {
+                parent_prefix.push('/');
+            }
+            parent_prefix.push_str(segment);
+            for name in &build_names {
+                expected.push(format!("{}/{}", parent_prefix, name));
+            }
+        }
     }
 
     // Root-level build files
@@ -450,56 +450,523 @@ fn manifest_implied_targets(
     (targets, confidence)
 }
 
-fn detect_targets(
-    tree: &[GitTreeEntry],
-    repo: &Repository,
-    manifest_paths: &[String],
-) -> Result<Option<TargetDetection>, String> {
-    let Some((owner, repo_name)) = repo.full_name.split_once('/') else {
-        return Ok(None);
-    };
-    let Some(primary_manifest_path) = select_primary_manifest_path(manifest_paths) else {
-        return Ok(None);
-    };
-    let mut targets = BTreeSet::new();
-    let mut confidence = DetectionConfidence::Low;
+const VERSION_CATALOG_PATH: &str = "gradle/libs.versions.toml";
 
-    let (topic_targets, topic_confidence) = detect_targets_from_topics(&repo.topics);
-    targets.extend(topic_targets);
-    confidence.promote(topic_confidence);
+fn is_version_catalog_path(path: &str) -> bool {
+    path.eq_ignore_ascii_case(VERSION_CATALOG_PATH)
+}
 
-    let (manifest_targets, manifest_confidence) = manifest_implied_targets(manifest_paths);
-    targets.extend(manifest_targets);
-    confidence.promote(manifest_confidence);
-
-    let build_paths = find_build_file_paths(tree, primary_manifest_path);
-    if build_paths.is_empty() && targets.is_empty() {
-        debug!(repo = %repo.full_name, module = %module_key_from_manifest_path(primary_manifest_path), "No target evidence found");
-        return Ok(None);
+fn merge_build_targets(
+    content_lower: &str,
+    targets: &mut BTreeSet<&'static str>,
+    confidence: &mut DetectionConfidence,
+) {
+    let (build_targets, build_confidence) = detect_targets_from_build_content(content_lower);
+    if !build_targets.is_empty() {
+        targets.extend(build_targets);
+        confidence.promote(build_confidence);
     }
+}
 
-    for path in &build_paths {
-        let content = client()
-            .get_file_content(owner, repo_name, path)
-            .map_err(|e| format!("Failed to read build file {}: {}", path, e))?;
-        let lower = content.to_lowercase();
-        let (build_targets, build_confidence) = detect_targets_from_build_content(&lower);
+fn clean_build(content: &str) -> String {
+    // POM 正文中的撇号、引号和 URL 不遵循 Gradle 字符串的转义规则。
+    let content = content.trim_start_matches('\u{feff}').trim_start();
+    if content.starts_with('<') {
+        static XML_COMMENT: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"(?s)<!--.*?(?:-->|\z)").expect("valid XML comment pattern")
+        });
+        return XML_COMMENT.replace_all(content, "").into_owned();
+    }
+    // 先把整个字符串作为一个词处理，避免 URL、META-INF/* 和字符串中的大括号改变作用域。
+    static GRADLE_TOKEN: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r#"(?xs)
+            // [^\n]* | /\* .*? (?:\*/|\z)
+            | """ .*? (?:"""|\z) | ''' .*? (?:'''|\z)
+            | " (?: \\. | [^"\\] )* " | ' (?: \\. | [^'\\] )* '
+            | [\{\}]
+        "#,
+        )
+        .expect("valid Gradle token pattern")
+    });
+    let mut active = String::with_capacity(content.len());
+    let mut end = 0;
+    let mut constraint_depth = 0;
+    for token in GRADLE_TOKEN.find_iter(content) {
+        let gap = &content[end..token.start()];
+        end = token.end();
+        let value = token.as_str();
+        if constraint_depth > 0 {
+            match value {
+                "{" => constraint_depth += 1,
+                "}" => constraint_depth -= 1,
+                _ => {}
+            }
+            if constraint_depth == 0 {
+                active.push('}');
+            }
+            continue;
+        }
+        active.push_str(gap);
+        match value {
+            // constraints 中的版本约束不会把库加入 classpath。
+            "{" if active.trim_end().ends_with("constraints") => {
+                constraint_depth = 1;
+                active.push('{');
+            }
+            "{" | "}" => active.push_str(value),
+            _ if value.starts_with('/') => active.push(' '),
+            // 示例脚本中的换行和分隔符不能开始新的依赖声明。
+            _ if value.contains(['\n', '\r']) => active.push_str("\"\""),
+            _ => active.push_str(&value.replace([';', '{', '}'], " ")),
+        }
+    }
+    if constraint_depth == 0 {
+        active.push_str(&content[end..]);
+    }
+    active
+}
 
-        if !build_targets.is_empty() {
-            targets.extend(build_targets);
-            confidence.promote(build_confidence);
+fn catalog_library_coordinate(spec: &toml::Value) -> Option<String> {
+    if let Some(text) = spec.as_str() {
+        return Some(text.to_string());
+    }
+    let table = spec.as_table()?;
+    if let Some(module) = table.get("module").and_then(|v| v.as_str()) {
+        return Some(module.to_string());
+    }
+    match (
+        table.get("group").and_then(|v| v.as_str()),
+        table.get("name").and_then(|v| v.as_str()),
+    ) {
+        (Some(group), Some(name)) => Some(format!("{group}:{name}")),
+        _ => None,
+    }
+}
+
+fn catalog_library_coordinates(catalog_toml: &str) -> Vec<(String, String)> {
+    let Ok(root) = toml::from_str::<toml::Table>(catalog_toml) else {
+        return Vec::new();
+    };
+    let empty_libraries = toml::Table::new();
+    let libraries = root
+        .get("libraries")
+        .and_then(|value| value.as_table())
+        .unwrap_or(&empty_libraries);
+
+    let mut coordinates: Vec<(String, String)> = libraries
+        .iter()
+        .filter_map(|(alias, spec)| {
+            catalog_library_coordinate(spec)
+                .map(|coord| (alias.to_lowercase(), coord.to_lowercase()))
+        })
+        .collect();
+
+    // [bundles] 展开为 `bundles.<bundle>` 别名的多条坐标:libs.bundles.* 引用命中时
+    // 即可一次解析出组内所有库坐标,且不会与同名普通库别名混淆
+    if let Some(bundles) = root.get("bundles").and_then(|value| value.as_table()) {
+        for (bundle_name, members) in bundles {
+            let Some(member_names) = members.as_array() else {
+                continue;
+            };
+            for member in member_names.iter().filter_map(|value| value.as_str()) {
+                let spec = libraries.get(member).or_else(|| {
+                    let lower = member.to_lowercase();
+                    libraries
+                        .iter()
+                        .find(|(alias, _)| alias.to_lowercase() == lower)
+                        .map(|(_, spec)| spec)
+                });
+                if let Some(coord) = spec.and_then(catalog_library_coordinate) {
+                    coordinates.push((
+                        format!("bundles.{bundle_name}").to_lowercase(),
+                        coord.to_lowercase(),
+                    ));
+                }
+            }
         }
     }
 
-    if targets.is_empty() {
-        debug!(repo = %repo.full_name, module = %module_key_from_manifest_path(primary_manifest_path), "No supported targets detected");
-        return Ok(None);
+    coordinates
+}
+
+fn normalize_catalog_alias(value: &str) -> String {
+    value
+        .chars()
+        .map(|c| {
+            if c == '-' || c == '_' {
+                '.'
+            } else {
+                c.to_ascii_lowercase()
+            }
+        })
+        .collect()
+}
+
+/// 收集构建脚本中以 `libs.<alias>` 形式引用到的 catalog 坐标。
+fn referenced_catalog_coordinates<'a>(
+    builds: &[String],
+    catalog_libraries: &'a [(String, String)],
+) -> Vec<&'a str> {
+    if catalog_libraries.is_empty() {
+        return Vec::new();
     }
 
-    Ok(Some(TargetDetection {
+    let mut referenced_aliases = BTreeSet::new();
+    for content in builds {
+        let mut rest = content.as_str();
+        while let Some(pos) = rest.find("libs.") {
+            rest = &rest[pos + 5..];
+            // 支持引号访问器(libs."nukkit-mot" / libs.bundles."mot-suite")与点分/驼峰访问器
+            let end = rest
+                .find(|c: char| {
+                    !(c.is_ascii_alphanumeric()
+                        || c == '.'
+                        || c == '-'
+                        || c == '_'
+                        || c == '"'
+                        || c == '\'')
+                })
+                .unwrap_or(rest.len());
+            let accessor: String = rest[..end]
+                .chars()
+                .filter(|c| *c != '"' && *c != '\'')
+                .collect();
+            let accessor = accessor.trim_matches('.');
+            if !accessor.is_empty() {
+                referenced_aliases.insert(normalize_catalog_alias(accessor));
+            }
+            rest = &rest[end..];
+        }
+    }
+
+    // 支持 `libs.mot.get()` / `libs.mot.orNull` 等访问器后缀:以 `别名.` 前缀匹配,
+    // 同一段引用命中多个别名时取最长匹配,避免子别名误带出父别名依赖。
+    // 除点分形式(nukkit.mot)外同时匹配紧凑形式(nukkitmot),兼容 `libs.nukkitMot` 驼峰访问器。
+    let normalized_libraries: Vec<(String, String)> = catalog_libraries
+        .iter()
+        .map(|(alias, _)| {
+            let dot_form = normalize_catalog_alias(alias);
+            // bundles 键保留 `bundles.` 分段,仅压缩 bundle 名内部的点,避免与 libs.bundles.* 访问器错位
+            let compact_form = match dot_form.strip_prefix("bundles.") {
+                Some(bundle_name) => format!("bundles.{}", bundle_name.replace('.', "")),
+                None => dot_form.replace('.', ""),
+            };
+            (dot_form, compact_form)
+        })
+        .collect();
+    let mut matched_aliases = BTreeSet::new();
+    for accessor in &referenced_aliases {
+        if let Some((best_alias, _)) = normalized_libraries
+            .iter()
+            .filter(|(dot_form, compact_form)| {
+                [dot_form.as_str(), compact_form.as_str()]
+                    .iter()
+                    .any(|form| {
+                        !form.is_empty()
+                            && (accessor == form
+                                || accessor
+                                    .strip_prefix(form)
+                                    .is_some_and(|rest| rest.starts_with('.')))
+                    })
+            })
+            .max_by_key(|(dot_form, _)| dot_form.len())
+        {
+            matched_aliases.insert(best_alias.clone());
+        }
+    }
+
+    catalog_libraries
+        .iter()
+        .filter(|(alias, _)| matched_aliases.contains(&normalize_catalog_alias(alias)))
+        .map(|(_, coord)| coord.as_str())
+        .collect()
+}
+
+fn is_foreign_runtime(group: &str, artifact: &str) -> bool {
+    matches!(
+        (group, artifact),
+        ("org.bukkit", "bukkit" | "bukkit-api")
+            | ("org.spigotmc", "spigot" | "spigot-api")
+            | (
+                "io.papermc" | "io.papermc.paper" | "com.destroystokyo.paper",
+                "paper-api"
+            )
+            | ("com.velocitypowered", "velocity-api")
+            | ("dev.waterdog.waterdogpe", "waterdog" | "waterdogpe")
+    )
+}
+
+fn foreign_coordinate(coordinate: &str) -> bool {
+    let mut parts = coordinate.split(':');
+    matches!((parts.next(), parts.next()), (Some(group), Some(artifact)) if is_foreign_runtime(group, artifact))
+}
+
+fn foreign_gradle_map(arguments: &str) -> bool {
+    let mut group = "";
+    let mut name = "";
+    for pair in arguments.split(',') {
+        let Some((key, value)) = pair.split_once([':', '=']) else {
+            break;
+        };
+        let value = value.trim();
+        if !value.starts_with(['\'', '"']) {
+            continue;
+        }
+        let value = value.trim_matches(['\'', '"']);
+        match key.trim() {
+            "group" => group = value,
+            "name" => name = value,
+            _ => {}
+        }
+    }
+    is_foreign_runtime(group, name)
+}
+
+fn declares_foreign_maven_runtime(pom: &str) -> bool {
+    // 依赖管理、构建插件和排除项中也可能出现完全相同的坐标。
+    static INDIRECT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?sx)
+            <dependencymanagement\s*> .*? </dependencymanagement\s*>
+          | <plugins\s*> .*? </plugins\s*>
+          | <exclusions\s*> .*? </exclusions\s*>
+        ",
+        )
+        .expect("valid Maven indirect dependency pattern")
+    });
+    static DEPENDENCY: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?s)<dependency\s*>(.*?)</dependency\s*>")
+            .expect("valid Maven dependency pattern")
+    });
+    let direct = INDIRECT.replace_all(pom, "");
+    DEPENDENCY.captures_iter(&direct).any(|dep| {
+        let field = |open: &str, close: &str| {
+            dep[1]
+                .split_once(open)
+                .and_then(|(_, rest)| rest.split_once(close))
+                .map_or("", |(value, _)| value.trim())
+        };
+        field("<scope>", "</scope>") != "test"
+            && is_foreign_runtime(
+                field("<groupid>", "</groupid>"),
+                field("<artifactid>", "</artifactid>"),
+            )
+    })
+}
+
+/// 只有直接声明的运行时依赖可以触发旧记录删除。排除规则、仓库地址和普通字符串不算。
+fn declares_foreign_runtime(builds: &[String], libraries: &[(String, String)]) -> bool {
+    static GRADLE: LazyLock<Regex> = LazyLock::new(|| {
+        let config = "(?:compileonlyapi|compileonly|compile|implementation|api|runtimeonly|providedcompile|provided)";
+        let pair = r#"\w+ \s* [:=] \s* (?:["'][^"'\r\n]*["']|[\w.]+)"#;
+        Regex::new(&format!(
+            r#"(?mx)
+            (?:^|[;{{}}]) \s* (?:dependencies\s*\.\s*)?
+            (?: {config} \b \s* \(? | add \b \s* \(? \s* ["']{config}["'] \s* , ) \s*
+            (?: ["']+(?P<coord>[^"'\r\n]+)["']+
+              | (?P<alias>libs\.[\w."'\-]+)
+              | (?P<map>{pair}(?:\s*,\s*{pair})+)
+            )
+        "#
+        ))
+        .expect("valid Gradle dependency pattern")
+    });
+    let mut aliases = Vec::new();
+    for build in builds {
+        if build.trim_start().starts_with('<') {
+            if declares_foreign_maven_runtime(build) {
+                return true;
+            }
+            continue;
+        }
+        for declaration in GRADLE.captures_iter(build) {
+            if declaration
+                .name("coord")
+                .is_some_and(|c| foreign_coordinate(c.as_str()))
+                || declaration.name("map").is_some_and(|args| {
+                    !build[args.end()..].trim_start().starts_with('+')
+                        && foreign_gradle_map(args.as_str())
+                })
+            {
+                return true;
+            }
+            if let Some(alias) = declaration.name("alias") {
+                aliases.push(alias.as_str().to_string());
+            }
+        }
+    }
+    referenced_catalog_coordinates(&aliases, libraries)
+        .into_iter()
+        .any(foreign_coordinate)
+}
+
+struct TargetInputs<'a> {
+    topics: &'a [String],
+    is_submodule: bool,
+    manifest_paths: &'a [String],
+    module_builds: &'a [String],
+    root_builds: &'a [String],
+    catalog_toml: Option<&'a str>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum MissingTarget {
+    ForeignRuntime,
+    InsufficientEvidence,
+}
+
+fn clean_builds(builds: &[String]) -> Vec<String> {
+    builds
+        .iter()
+        .map(|build| clean_build(build).to_lowercase())
+        .collect()
+}
+
+fn resolve_module_targets(input: TargetInputs) -> Result<TargetDetection, MissingTarget> {
+    let (mut targets, mut confidence) = manifest_implied_targets(input.manifest_paths);
+    let builds = clean_builds(input.module_builds);
+    if !input.is_submodule {
+        let (topics, level) = detect_targets_from_topics(input.topics);
+        targets.extend(topics);
+        confidence.promote(level);
+        for content in builds.iter().chain(&clean_builds(input.root_builds)) {
+            merge_build_targets(content, &mut targets, &mut confidence);
+        }
+        if let Some(catalog) = input.catalog_toml {
+            let active = catalog
+                .lines()
+                .map(|line| line.split('#').next().unwrap_or_default())
+                .collect::<Vec<_>>()
+                .join("\n");
+            merge_build_targets(&active.to_lowercase(), &mut targets, &mut confidence);
+        }
+    } else {
+        let libraries = input
+            .catalog_toml
+            .map(catalog_library_coordinates)
+            .unwrap_or_default();
+        let mut declared = BTreeSet::new();
+        for content in &builds {
+            merge_build_targets(content, &mut declared, &mut confidence);
+        }
+        for coord in referenced_catalog_coordinates(&builds, &libraries) {
+            merge_build_targets(coord, &mut declared, &mut confidence);
+        }
+        // 共享子工程不会抵消显式的平台依赖。本地 jar 的内容仍然无法从构建脚本确认。
+        let local_jar = builds.iter().any(|s| {
+            contains_any(
+                s,
+                &[
+                    "files(",
+                    "files (",
+                    "filetree(",
+                    "filetree (",
+                    "<systempath>",
+                ],
+            )
+        });
+        if declared.is_empty() && !local_jar && declares_foreign_runtime(&builds, &libraries) {
+            if !input.manifest_paths.iter().any(|path| {
+                manifest_filename(path) == "powernukkitx.yml" || is_annotation_manifest_path(path)
+            }) {
+                return Err(MissingTarget::ForeignRuntime);
+            }
+            targets.retain(|target| *target == "pnx");
+        }
+        targets.extend(declared);
+        if targets.is_empty() {
+            let parents = clean_builds(input.root_builds);
+            for content in &parents {
+                merge_build_targets(content, &mut targets, &mut confidence);
+            }
+            for coord in referenced_catalog_coordinates(&parents, &libraries) {
+                merge_build_targets(coord, &mut targets, &mut confidence);
+            }
+        }
+    }
+    if targets.is_empty() {
+        return Err(MissingTarget::InsufficientEvidence);
+    }
+    Ok(TargetDetection {
         targets: ordered_targets(&targets),
         confidence,
-    }))
+    })
+}
+
+fn build_module(
+    data: &RepositoryBuild,
+    manifest_paths: &[String],
+    result: &mut BuildResult,
+) -> Result<(), String> {
+    let Some(primary_manifest_path) = select_primary_manifest_path(manifest_paths) else {
+        return Ok(());
+    };
+    // 仓库的模块总数决定 ID。更新只读取当前条目，但同模块切换清单时仍按 ID 匹配。
+    let stored_manifest = data
+        .updating
+        .is_some_and(|old| manifest_paths.contains(&old.manifest_path));
+    if let Some(old) = data.updating
+        && !stored_manifest
+        && build_plugin_id(
+            &data.repo.full_name,
+            primary_manifest_path,
+            data.is_multi_module,
+        ) != old.id
+    {
+        return Ok(());
+    }
+    let module_key = module_key_from_manifest_path(primary_manifest_path);
+    let module_prefix = format!("{module_key}/");
+
+    let mut module_builds = Vec::new();
+    let mut root_builds = Vec::new();
+    let mut catalog_toml = None;
+
+    for path in find_build_file_paths(&data.tree, primary_manifest_path) {
+        let content = (data.read_file)(path)
+            .map_err(|e| format!("Failed to read build file {}: {}", path, e))?;
+        if is_version_catalog_path(path) {
+            catalog_toml = Some(content);
+        } else if data.is_multi_module
+            && !module_key.is_empty()
+            && path
+                .get(..module_prefix.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(&module_prefix))
+        {
+            module_builds.push(content);
+        } else {
+            root_builds.push(content);
+        }
+    }
+
+    let detection = match resolve_module_targets(TargetInputs {
+        topics: &data.repo.topics,
+        is_submodule: data.is_multi_module && !module_key.is_empty(),
+        manifest_paths,
+        module_builds: &module_builds,
+        root_builds: &root_builds,
+        catalog_toml: catalog_toml.as_deref(),
+    }) {
+        Ok(targets) => Some(targets),
+        Err(MissingTarget::InsufficientEvidence) if !stored_manifest => return Ok(()),
+        Err(MissingTarget::InsufficientEvidence) => None,
+        Err(MissingTarget::ForeignRuntime) => {
+            debug!(repo = %data.repo.full_name, module = %module_key, "Skipping foreign runtime");
+            return Ok(());
+        }
+    };
+    let Some(manifest) = parse_manifest_group(data, manifest_paths)? else {
+        return Ok(());
+    };
+    // 仅可解析的清单允许因运行时证据不足保留历史记录。
+    match detection {
+        Some(targets) => result
+            .plugins
+            .push(nukkit_yml_to_plugin(data, manifest, targets)),
+        None => result.unresolved_manifests.push(manifest.0),
+    }
+    Ok(())
 }
 
 fn slugify_segment(value: &str) -> String {
@@ -520,14 +987,9 @@ fn slugify_segment(value: &str) -> String {
     slug.trim_matches('-').to_string()
 }
 
-fn build_plugin_id(
-    owner: &str,
-    repo_name: &str,
-    manifest_path: &str,
-    is_multi_module: bool,
-) -> String {
+fn build_plugin_id(full_name: &str, manifest_path: &str, is_multi_module: bool) -> String {
     if !is_multi_module {
-        return format!("{}/{}", owner, repo_name);
+        return full_name.to_string();
     }
 
     let module_key = module_key_from_manifest_path(manifest_path);
@@ -537,7 +999,7 @@ fn build_plugin_id(
         slugify_segment(&module_key)
     };
 
-    format!("{}/{}--{}", owner, repo_name, suffix)
+    format!("{full_name}--{suffix}")
 }
 
 pub fn build_plugins_from_nukkit_with_tree(
@@ -545,50 +1007,37 @@ pub fn build_plugins_from_nukkit_with_tree(
     manifest_paths: &[String],
     prefetched_tree: Option<Vec<GitTreeEntry>>,
 ) -> Result<Vec<Plugin>, String> {
-    build_plugins_from_nukkit_with_tree_options(
-        repo,
-        manifest_paths,
+    let options = BuildOptions {
         prefetched_tree,
-        BuildOptions::default(),
-    )
+        ..Default::default()
+    };
+    Ok(build_plugins(repo, manifest_paths, options)?.plugins)
 }
 
-pub fn build_plugins_from_nukkit_with_tree_options(
-    repo: &Repository,
-    manifest_paths: &[String],
-    prefetched_tree: Option<Vec<GitTreeEntry>>,
-    options: BuildOptions,
-) -> Result<Vec<Plugin>, String> {
-    let (owner, repo_name) = match repo.full_name.split_once('/') {
-        Some((o, r)) => (o, r),
-        None => {
-            debug!(repo = %repo.full_name, "Skip: invalid repo name");
-            return Ok(Vec::new());
-        }
-    };
+#[derive(Default)]
+pub(crate) struct BuildResult {
+    pub plugins: Vec<Plugin>,
+    pub unresolved_manifests: Vec<String>,
+}
 
-    let default_branch = repo.default_branch.as_deref().unwrap_or("main");
+struct RepositoryBuild<'a> {
+    repo: &'a Repository,
+    updating: Option<&'a Plugin>,
+    read_file: &'a dyn Fn(&str) -> Result<String, String>,
+    context: PostProcessContext<'a>,
+    is_multi_module: bool,
+    tree: Vec<GitTreeEntry>,
+    releases: Vec<Release>,
+    readme: String,
+    license: License,
+    contributors: Vec<Contributor>,
+    icon_url: String,
+    gallery: Vec<GalleryItem>,
+    categories: Vec<String>,
+}
 
-    let manifest_groups = group_manifest_paths(manifest_paths);
-    if manifest_groups.is_empty() {
-        debug!(repo = %repo.full_name, "Skip: no plugin manifests found");
-        return Ok(Vec::new());
-    }
-
-    let tree = match prefetched_tree {
-        Some(tree) => tree,
-        None => get_tree(owner, repo_name, default_branch)?,
-    };
-
-    let releases = client()
-        .get_releases(owner, repo_name)
-        .map_err(|e| format!("Failed to get releases for {}: {}", repo.full_name, e))?;
-    let readme = client()
-        .get_readme(owner, repo_name)
-        .map_err(|e| format!("Failed to get readme for {}: {}", repo.full_name, e))?;
-    let repo_categories = detect_categories(repo, &readme, options);
-
-    let license = repo.license.as_ref().map_or_else(
+fn repository_license(repo: &Repository, default_branch: &str) -> License {
+    repo.license.as_ref().map_or_else(
         || License {
             id: "ARR".to_string(),
             name: "All Rights Reserved".to_string(),
@@ -614,57 +1063,65 @@ pub fn build_plugins_from_nukkit_with_tree_options(
                 url,
             }
         },
-    );
+    )
+}
 
-    let icon_url = find_logo_url(&tree, owner, repo_name, default_branch)
-        .unwrap_or_else(|| repo.owner.avatar_url.clone());
-    let repo_gallery = find_gallery_items(&tree, owner, repo_name, default_branch);
-    let contributors = client()
-        .get_contributors_by_url(&repo.contributors_url)
-        .map_err(|e| format!("Failed to get contributors for {}: {}", repo.full_name, e))?;
-
-    let is_multi_module = manifest_groups.len() > 1;
-    let mut plugins = Vec::new();
-
-    for manifest_group in manifest_groups {
-        let Some(primary_manifest_path) = select_primary_manifest_path(&manifest_group) else {
-            continue;
-        };
-
-        let Some(target_detection) = detect_targets(&tree, repo, &manifest_group)? else {
-            debug!(repo = %repo.full_name, manifest = %primary_manifest_path, "Skip: no supported targets detected");
-            continue;
-        };
-
-        let Some((manifest_path, nukkit_yml)) =
-            parse_manifest_group(owner, repo_name, &repo.full_name, &manifest_group)?
-        else {
-            continue;
-        };
-
-        if let Some(plugin) = nukkit_yml_to_plugin(
-            nukkit_yml,
-            repo,
-            &releases,
-            &readme,
-            &license,
-            owner,
-            repo_name,
-            default_branch,
-            &contributors,
-            &icon_url,
-            repo_gallery.clone(),
-            &repo_categories,
-            &manifest_path,
-            &target_detection,
-            is_multi_module,
-            &tree,
-        ) {
-            plugins.push(plugin);
-        }
+pub(crate) fn build_plugins(
+    repo: &Repository,
+    manifest_paths: &[String],
+    mut options: BuildOptions,
+) -> Result<BuildResult, String> {
+    let mut result = BuildResult::default();
+    let Some((owner, repo_name)) = repo.full_name.split_once('/') else {
+        debug!(repo = %repo.full_name, "Skip: invalid repo name");
+        return Ok(result);
+    };
+    let manifest_groups = group_manifest_paths(manifest_paths);
+    if manifest_groups.is_empty() {
+        debug!(repo = %repo.full_name, "Skip: no plugin manifests found");
+        return Ok(result);
     }
+    let branch = repo.default_branch.as_deref().unwrap_or("main");
+    let tree = match options.prefetched_tree.take() {
+        Some(tree) => tree,
+        None => get_tree(owner, repo_name, branch)?,
+    };
+    let releases = client()
+        .get_releases(owner, repo_name)
+        .map_err(|e| format!("Failed to get releases for {}: {}", repo.full_name, e))?;
+    let readme = client()
+        .get_readme(owner, repo_name)
+        .map_err(|e| format!("Failed to get readme for {}: {}", repo.full_name, e))?;
+    let categories = detect_categories_with_classifier(repo, &options, |categories| {
+        crate::ai::classify_readme_categories(&readme, categories)
+    });
+    let data = RepositoryBuild {
+        repo,
+        updating: options.updating,
+        read_file: &|path| client().get_file_content(owner, repo_name, path),
+        context: PostProcessContext {
+            owner,
+            repo: repo_name,
+            branch,
+        },
+        is_multi_module: manifest_groups.len() > 1,
+        icon_url: find_logo_url(&tree, owner, repo_name, branch)
+            .unwrap_or_else(|| repo.owner.avatar_url.clone()),
+        gallery: find_gallery_items(&tree, owner, repo_name, branch),
+        tree,
+        releases,
+        readme,
+        license: repository_license(repo, branch),
+        contributors: client()
+            .get_contributors_by_url(&repo.contributors_url)
+            .map_err(|e| format!("Failed to get contributors for {}: {}", repo.full_name, e))?,
+        categories,
+    };
 
-    Ok(plugins)
+    for group in manifest_groups {
+        build_module(&data, &group, &mut result)?;
+    }
+    Ok(result)
 }
 
 /// 按优先级排列模块内的清单候选:plugin.yml > powernukkitx.yml >
@@ -689,16 +1146,15 @@ fn manifest_priority(path: &str) -> u8 {
 /// 代码搜索返回的 .java 命中可能包含未标注 @PluginMeta 的类,
 /// 因此注解清单必须逐候选尝试而非只取第一个。
 fn parse_manifest_group(
-    owner: &str,
-    repo_name: &str,
-    repo_full_name: &str,
+    data: &RepositoryBuild,
     manifest_group: &[String],
 ) -> Result<Option<(String, crate::nukkit::NukkitPluginYml)>, String> {
+    let repo_full_name = &data.repo.full_name;
     let mut candidates = 0;
     let mut missing = 0;
     for path in ordered_manifest_candidates(manifest_group) {
         candidates += 1;
-        let content = match client().get_file_content(owner, repo_name, path) {
+        let content = match (data.read_file)(path) {
             Ok(content) => content,
             // 代码搜索/旧缓存给出的候选可能已从仓库删除,换下一个候选即可
             Err(e) if e == "not found" => {
@@ -776,6 +1232,48 @@ fn jar_name_matches(stem: &str, name: &str) -> bool {
         Some(rest) => rest.is_empty() || rest.starts_with(['-', '_', '.', ' ']),
         None => false,
     }
+}
+
+/// 宽松匹配「名称 + 平台词后缀」的连写产物名(如 `MyPluginNukkit` 对应 `MyPlugin`):
+/// 仅放宽紧跟已知平台词(后可跟数字版本)的形式,避免 `Foo` 误认领 `FooBar` 同前缀产物。
+fn jar_name_matches_platform_suffix(stem: &str, name: &str) -> bool {
+    const PLATFORM_WORDS: &[&str] = &[
+        "powernukkitx",
+        "powernukkit",
+        "nukkitmot",
+        "nukkitx",
+        "nukkit",
+        "nkmot",
+        "nkx",
+        "pnx",
+        "lumi",
+    ];
+    let compact_name: String = name
+        .trim()
+        .to_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    if compact_name.is_empty() {
+        return false;
+    }
+    let first_part = stem
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .next()
+        .unwrap_or("")
+        .to_lowercase();
+    let Some(rest) = first_part.strip_prefix(&compact_name) else {
+        return false;
+    };
+    PLATFORM_WORDS.iter().any(|word| {
+        rest.strip_prefix(word).is_some_and(|after| {
+            after.is_empty() || after.chars().next().is_some_and(|c| c.is_ascii_digit())
+        })
+    })
+}
+
+fn jar_owner_name_matches(stem: &str, name: &str) -> bool {
+    jar_name_matches(stem, name) || jar_name_matches_platform_suffix(stem, name)
 }
 
 /// 提取 GitHub digest 字段中的 sha256 hex("sha256:<64 位十六进制>")。
@@ -872,11 +1370,13 @@ fn jar_camel_tokens(value: &str) -> Vec<String> {
     tokens
 }
 
-/// 词边界匹配:别名按分隔符/CamelCase 拆成多个 token 时要求全部命中
-/// ("nukkit-mot" 能匹配 "NeverMiss-Nukkit-MOT-1.0",不会被拆开的单词误伤)。
+/// 模块目录按完整词匹配，不能把 Nukkit-MOT 中的 Nukkit 当成兄弟模块的目录标识。
 fn jar_matches_tokens(stem: &str, aliases: &[String]) -> bool {
     let stem_tokens = jar_tokens(stem);
     aliases.iter().any(|alias| {
+        if alias == "nukkit" && jar_matches_target(stem, "nkmot") {
+            return false;
+        }
         let expected = jar_tokens(alias);
         !expected.is_empty() && expected.iter().all(|part| stem_tokens.contains(part))
     })
@@ -890,21 +1390,70 @@ fn module_jar_tokens(manifest_path: &str) -> Vec<String> {
         .collect()
 }
 
-fn target_jar_tokens(targets: &[String]) -> Vec<String> {
-    let mut tokens = Vec::new();
-    for target in targets {
-        let aliases: &[&str] = match target.as_str() {
-            "nkx" => &["nkx", "nukkitx", "nukkit", "nk"],
-            "nkmot" => &["nukkit-mot", "nkmot", "nk-mot"],
-            "pnx" => &["powernukkitx", "powernukkit", "pnx"],
-            "lumi" => &["lumi"],
-            _ => &[],
-        };
-        for alias in aliases {
-            tokens.push((*alias).to_string());
+/// 短目录名(如 `mot`,长度 <4 未进 module_jar_tokens)模块的产物若以目录名开头命名
+/// (`mot-1.0.jar`),用于在 module_tokens 为空时兜底通过归属门禁/CI 回退。
+/// 要求前缀紧跟分隔符,避免 `api` 误认领 `Foo-api` 之类伴随包。
+fn jar_matches_short_module_key(stem: &str, module_key: &str) -> bool {
+    module_key
+        .rsplit('/')
+        .next()
+        .filter(|segment| !segment.is_empty() && segment.len() < 4)
+        .is_some_and(|segment| jar_name_matches(stem, segment))
+}
+
+/// 去掉 jar 主干开头的插件/仓库名前缀,剩余部分用于判断平台变体词(如 `-Lumi` / `-NukkitMOT`)。
+/// 优先剥离最长的匹配前缀,避免插件名本身含 Nukkit/Lumi 等词时被误判成目标变体。
+fn jar_variant_suffix_stem<'a>(stem: &'a str, names: &[&str]) -> &'a str {
+    let mut best_rest = stem;
+    for name in names {
+        let name = name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        if stem
+            .get(..name.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(name))
+            && let Some(rest) = stem.get(name.len()..)
+            && (rest.is_empty()
+                || rest.starts_with(['-', '_', '.', ' '])
+                || jar_name_matches_platform_suffix(stem, name))
+            && rest.len() < best_rest.len()
+        {
+            best_rest = rest;
         }
     }
-    tokens
+    best_rest
+}
+
+/// 平台词与 JAR 主干匹配:额外按 CamelCase 拆词并识别连写形式,
+/// 使 `NukkitMOT` 命中 `nkmot`、`ShitBotNukkit` 命中 `nukkit`;`PowerNukkit(X)`
+/// 不会被拆出的 `nukkit` 片段误判为 `nkx` 变体。
+fn jar_matches_target(stem: &str, target: &str) -> bool {
+    let compact: String = stem
+        .to_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    let tokens = jar_camel_tokens(stem);
+    match target {
+        "nkmot" => compact.contains("nukkitmot") || compact.contains("nkmot"),
+        "nkx" => {
+            !compact.contains("nukkitmot")
+                && !compact.contains("nkmot")
+                && !compact.contains("powernukkit")
+                && tokens
+                    .iter()
+                    .any(|t| matches!(t.as_str(), "nkx" | "nukkitx" | "nukkit" | "nk"))
+        }
+        "pnx" => {
+            compact.contains("powernukkit")
+                || tokens
+                    .iter()
+                    .any(|t| matches!(t.as_str(), "pnx" | "powernukkitx" | "powernukkit"))
+        }
+        "lumi" => tokens.iter().any(|t| t == "lumi"),
+        _ => false,
+    }
 }
 
 /// 明显属于其他平台(Spigot/Fabric/... )的产物,不应挂到 Nukkit 系条目上。
@@ -922,12 +1471,14 @@ const FOREIGN_PLATFORM_TOKENS: &[&str] = &[
     "sponge",
     "hytale",
     "minestom",
+    "waterdog",
+    "waterdogpe",
 ];
 
 fn is_foreign_platform_jar(stem: &str, own_names: &[String]) -> bool {
     let tokens = jar_camel_tokens(stem);
     FOREIGN_PLATFORM_TOKENS.iter().any(|platform| {
-        // 插件/仓库/模块名里本身带平台词时不能据此判定归属
+        // 插件或仓库名里本身带平台词时不能据此判定归属
         // (例如名为 PaperChat 的 Nukkit 插件)
         tokens.iter().any(|token| token == platform)
             && !own_names.iter().any(|name| name == platform)
@@ -946,120 +1497,201 @@ fn is_auxiliary_jar(stem: &str) -> bool {
         .any(|token| tokens.iter().any(|part| part == token))
 }
 
-const PREFIXED_PLUGIN_JAR_SCORE: u8 = 3;
-
-/// primary 的分层:本模块标识 > primary_target > 精确的插件/仓库名 >
-/// 带前缀的插件/仓库名 > 其它目标。同分时保留 release 资产顺序
-/// (与旧版“第一个文件”行为一致),不按体积猜。
-fn jar_primary_score(
-    filename: &str,
-    plugin_name: &str,
-    repo_name: &str,
-    manifest_path: &str,
-    targets: &[String],
-) -> u8 {
-    let stem = jar_stem(filename);
-    if jar_matches_tokens(stem, &module_jar_tokens(manifest_path)) {
-        return 6;
-    }
-    if targets.first().is_some_and(|primary| {
-        jar_matches_tokens(stem, &target_jar_tokens(std::slice::from_ref(primary)))
-    }) {
-        return 5;
-    }
-    if stem.eq_ignore_ascii_case(plugin_name.trim()) || stem.eq_ignore_ascii_case(repo_name.trim())
-    {
-        return 4;
-    }
-    if jar_name_matches(stem, plugin_name) || jar_name_matches(stem, repo_name) {
-        return PREFIXED_PLUGIN_JAR_SCORE;
-    }
-    if !targets.is_empty() && jar_matches_tokens(stem, &target_jar_tokens(&targets[1..])) {
-        return 2;
-    }
-    1
-}
-
-/// 将 motci.cn 的最近成功构建合成为一条快照版本:
-/// - version 形如 `ci-{build}`,prerelease = true;
-/// - 时间戳为 Jenkins 毫秒,转换为秒;
-/// - 多模块仓库只认领文件名带本模块标识的 jar,根模块回退到插件/仓库名;
-/// - published_at 不参与 project_updated_timestamp,避免 CI 构建刷"最近更新"。
-fn compose_motci_snapshot(
-    build: &JenkinsBuildInfo,
-    plugin_name: &str,
-    repo_name: &str,
-    manifest_path: &str,
-    targets: &[String],
-    is_multi_module: bool,
-) -> Option<Version> {
-    let jars: Vec<&(String, String)> = build
-        .artifacts
-        .iter()
-        .filter(|(filename, _)| is_installable_jar(filename))
-        .collect();
-
-    if jars.is_empty() {
-        return None;
-    }
-
-    let matched: Vec<&(String, String)> = if is_multi_module {
-        let mut module_tokens = module_jar_tokens(manifest_path);
-        module_tokens.extend(target_jar_tokens(targets));
-        let by_name = |(filename, _): &&(String, String)| {
-            let stem = jar_stem(filename);
-            jar_name_matches(stem, plugin_name) || jar_name_matches(stem, repo_name)
+/// 服务端运行时本体的文件名(而非插件):匹配 `nukkit-mot` 这类本体名,以及
+/// `nukkit-mot-1.26.70` / `Lumi_1.6` 这类紧跟版本号的形式;`nukkit-helper` 之类
+/// 以字母后缀开头的插件名不误伤。插件/仓库本身就叫该名字时除外。
+fn is_server_runtime_jar(stem: &str, plugin_name: &str, repo_name: &str) -> bool {
+    const SERVER_RUNTIME_JAR_BASES: &[&str] = &[
+        "powernukkitx",
+        "powernukkit",
+        "nukkit-mot",
+        "nukkit_mot",
+        "nukkitx",
+        "nukkit",
+        "nkmot",
+        "lumi",
+    ];
+    let lower = stem.to_ascii_lowercase();
+    let matched_base = SERVER_RUNTIME_JAR_BASES.iter().find(|base| {
+        let Some(rest) = lower.strip_prefix(*base) else {
+            return false;
         };
-        let matched: Vec<_> = if module_tokens.is_empty() {
-            // 根模块没有目录标识,只能按插件/仓库名认领
-            jars.iter().copied().filter(by_name).collect()
-        } else {
-            let by_module: Vec<_> = jars
-                .iter()
-                .copied()
-                .filter(|(filename, _)| jar_matches_tokens(jar_stem(filename), &module_tokens))
-                .collect();
-            if by_module.is_empty() {
-                // 产物名不带模块目录标识时回退到插件/仓库名(旧行为)
-                jars.iter().copied().filter(by_name).collect()
-            } else {
-                by_module
-            }
-        };
-        if matched.is_empty() {
-            debug!(
-                build = build.build_number,
-                "No motci artifact matches module, skipping snapshot"
-            );
-            return None;
+        let mut chars = rest.chars();
+        match chars.next() {
+            None => true,
+            Some('-' | '_') => chars.next().is_some_and(|c| c.is_ascii_digit()),
+            _ => false,
         }
-        matched
-    } else {
-        jars
+    });
+    let Some(base) = matched_base else {
+        return false;
     };
 
-    let names = [plugin_name, repo_name];
-    let display_name = matched
-        .first()
-        .map(|(filename, _)| jar_display_name(jar_stem(filename), &names))
-        .unwrap_or_else(|| format!("ci-{}", build.build_number));
+    let is_own_name = |name: &str| {
+        let name = name.trim();
+        name.eq_ignore_ascii_case(stem) || name.eq_ignore_ascii_case(base)
+    };
+    !is_own_name(plugin_name) && !is_own_name(repo_name)
+}
 
+const PREFIXED_PLUGIN_JAR_SCORE: u8 = 3;
+
+pub(crate) struct JarContext<'a> {
+    pub plugin_name: &'a str,
+    pub repo_name: &'a str,
+    pub manifest_path: &'a str,
+    pub targets: &'a [String],
+    pub is_multi_module: bool,
+}
+
+impl JarContext<'_> {
+    fn accepts_variant(&self, stem: &str) -> bool {
+        // 单模块仍展示各平台构建。多模块中的普通 Nukkit/NKX 产物可供 MOT 使用。
+        if !self.is_multi_module {
+            return true;
+        }
+        let suffix = jar_variant_suffix_stem(stem, &[self.plugin_name, self.repo_name]);
+        !["nkmot", "pnx", "lumi"]
+            .iter()
+            .any(|t| jar_matches_target(suffix, t))
+            || self.targets.iter().any(|t| jar_matches_target(suffix, t))
+    }
+
+    fn matches_name(&self, stem: &str) -> bool {
+        let module = module_key_from_manifest_path(self.manifest_path);
+        jar_owner_name_matches(stem, self.plugin_name)
+            || ((!self.is_multi_module || module.is_empty())
+                && jar_owner_name_matches(stem, self.repo_name))
+            || (module_jar_tokens(self.manifest_path).is_empty()
+                && jar_matches_short_module_key(stem, &module))
+    }
+
+    fn is_named_mot_build(&self, stem: &str, tokens: &[String]) -> bool {
+        if self.targets.first().is_none_or(|t| t != "nkmot")
+            || !tokens.iter().any(|dir| dir == "nukkit")
+        {
+            return false;
+        }
+        let suffix = jar_variant_suffix_stem(stem, &[self.plugin_name, self.repo_name]);
+        if suffix == stem || !jar_matches_target(suffix, "nkmot") {
+            return false;
+        }
+        // 仓库名与平台标记之间只允许版本号，避免认领 Suite-Other-Nukkit-MOT。
+        static REPO_MOT: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"(?i)^[-_. ]*(?:v?\d+[\d._-]*[-_. ])?(?:nukkit|nk)[-_. ]?mot(?:[-_. ]|$)")
+                .expect("valid repository MOT suffix")
+        });
+        jar_owner_name_matches(stem, self.plugin_name) || REPO_MOT.is_match(suffix)
+    }
+
+    fn filter_module_files(&self, files: &mut Vec<VersionFile>) {
+        files.retain(|file| self.accepts_variant(jar_stem(&file.filename)));
+        let tokens = module_jar_tokens(self.manifest_path);
+        let by_module = |file: &VersionFile| jar_matches_tokens(jar_stem(&file.filename), &tokens);
+        let named_mot =
+            |file: &VersionFile| self.is_named_mot_build(jar_stem(&file.filename), &tokens);
+        if files.iter().any(named_mot) {
+            // 插件名能确定归属时保留其通用包，仓库名只在没有插件名匹配时兜底。
+            let by_plugin = |file: &VersionFile| {
+                jar_owner_name_matches(jar_stem(&file.filename), self.plugin_name)
+            };
+            if files.iter().any(by_plugin) {
+                files.retain(by_plugin);
+            } else {
+                files.retain(named_mot);
+            }
+            return;
+        }
+        if !tokens.is_empty() && files.iter().any(by_module) {
+            files.retain(by_module);
+            return;
+        }
+        files.retain(|file| self.matches_name(jar_stem(&file.filename)));
+    }
+
+    // 同分保留资产顺序。先确定归属，再比较运行时，避免其他插件仅靠平台词成为主下载。
+    fn primary_score(&self, filename: &str) -> u8 {
+        let stem = jar_stem(filename);
+        let tokens = module_jar_tokens(self.manifest_path);
+        if self.is_named_mot_build(stem, &tokens) {
+            return 7;
+        }
+        // NK-MOT 缩写只影响已归属文件的排序，不能靠它认领其他插件。
+        let mot_module = tokens.iter().any(|dir| {
+            matches!(
+                dir.as_str(),
+                "nukkit-mot" | "nukkit_mot" | "nukkitmot" | "nk-mot" | "nkmot"
+            )
+        });
+        if jar_matches_tokens(stem, &tokens) || (mot_module && jar_matches_target(stem, "nkmot")) {
+            return 6;
+        }
+        if self
+            .targets
+            .first()
+            .is_some_and(|primary| jar_matches_target(stem, primary))
+        {
+            return 5;
+        }
+        if stem.eq_ignore_ascii_case(self.plugin_name.trim())
+            || stem.eq_ignore_ascii_case(self.repo_name.trim())
+        {
+            return 4;
+        }
+        if jar_name_matches(stem, self.plugin_name) || jar_name_matches(stem, self.repo_name) {
+            return PREFIXED_PLUGIN_JAR_SCORE;
+        }
+        if self
+            .targets
+            .iter()
+            .skip(1)
+            .any(|target| jar_matches_target(stem, target))
+        {
+            return 2;
+        }
+        1
+    }
+}
+
+fn compose_motci_snapshot(build: &JenkinsBuildInfo, context: &JarContext) -> Option<Version> {
+    let own_names: Vec<String> = jar_camel_tokens(context.plugin_name)
+        .into_iter()
+        .chain(jar_camel_tokens(context.repo_name))
+        .collect();
+    let mut files: Vec<_> = build
+        .artifacts
+        .iter()
+        .filter(|(filename, _)| {
+            let stem = jar_stem(filename);
+            is_installable_jar(filename)
+                && !is_server_runtime_jar(stem, context.plugin_name, context.repo_name)
+                && !is_foreign_platform_jar(stem, &own_names)
+        })
+        .map(|(filename, relative_path)| VersionFile {
+            filename: filename.clone(),
+            url: artifact_url(&build.job_url, build.build_number, relative_path),
+            size: 0,
+            primary: false,
+            sha256: None,
+        })
+        .collect();
+
+    if context.is_multi_module {
+        context.filter_module_files(&mut files);
+    }
+    files.sort_by_key(|file| std::cmp::Reverse(context.primary_score(&file.filename)));
+    let first = files.first_mut()?;
+    first.primary = true;
+    let name = jar_display_name(
+        jar_stem(&first.filename),
+        &[context.plugin_name, context.repo_name],
+    );
     Some(Version {
         version: format!("ci-{}", build.build_number),
-        name: display_name,
+        name,
         prerelease: true,
         changelog: String::new(),
-        files: matched
-            .iter()
-            .enumerate()
-            .map(|(index, (filename, relative_path))| VersionFile {
-                filename: filename.clone(),
-                url: artifact_url(&build.job_url, build.build_number, relative_path),
-                size: 0,
-                primary: index == 0,
-                sha256: None,
-            })
-            .collect(),
+        files,
         downloads: 0,
         published_at: build.timestamp / 1000,
     })
@@ -1070,68 +1702,11 @@ fn sort_versions_newest_first(versions: &mut [Version]) {
     versions.sort_by(|a, b| b.published_at.cmp(&a.published_at));
 }
 
-/// release 中属于本模块、可安装的 .jar 资产。
-/// 排除 -sources/-javadoc 附件与明显属于其他平台的产物(插件/仓库/模块名里
-/// 自带平台词时豁免);模块标识与运行目标用于挑选唯一的 primary,并放到首位。
-/// 筛选后为空说明该 release 对本模块没有可安装产物,整个版本不产出。
-fn release_version_files(
-    release: &Release,
-    plugin_name: &str,
-    repo_name: &str,
-    manifest_path: &str,
-    targets: &[String],
-) -> Vec<VersionFile> {
-    let installable: Vec<&ReleaseAsset> = release
-        .assets
-        .iter()
-        .filter(|asset| is_installable_jar(&asset.name))
-        .collect();
-
-    if installable.is_empty() {
-        return Vec::new();
-    }
-
-    let own_names: Vec<String> = jar_camel_tokens(plugin_name)
-        .into_iter()
-        .chain(jar_camel_tokens(repo_name))
-        .chain(jar_camel_tokens(&module_key_from_manifest_path(
-            manifest_path,
-        )))
-        .collect();
-
-    let selected: Vec<&ReleaseAsset> = installable
-        .iter()
-        .copied()
-        .filter(|asset| !is_foreign_platform_jar(jar_stem(&asset.name), &own_names))
-        .collect();
-
-    if selected.is_empty() {
-        return Vec::new();
-    }
-
-    // 多模块仓库:有本模块标识的产物时只保留这些,避免把其他模块的 jar
-    // 挂到本模块;产物名不含模块标识时保持现有集合(名称回退)。
-    let module_tokens = module_jar_tokens(manifest_path);
-    let module_specific: Vec<&ReleaseAsset> = if module_tokens.is_empty() {
-        Vec::new()
-    } else {
-        selected
-            .iter()
-            .copied()
-            .filter(|asset| jar_matches_tokens(jar_stem(&asset.name), &module_tokens))
-            .collect()
-    };
-    let selected: Vec<&ReleaseAsset> = if module_specific.is_empty() {
-        selected
-    } else {
-        module_specific
-    };
-
-    // 同分时保留 release 资产顺序,不按体积猜平台。
+fn release_primary(files: &[VersionFile], context: &JarContext) -> usize {
     let mut primary = 0;
     let mut primary_score = 0;
-    for (index, asset) in selected.iter().enumerate() {
-        let score = jar_primary_score(&asset.name, plugin_name, repo_name, manifest_path, targets);
+    for (index, file) in files.iter().enumerate() {
+        let score = context.primary_score(&file.filename);
         if score > primary_score {
             primary = index;
             primary_score = score;
@@ -1139,133 +1714,100 @@ fn release_version_files(
     }
 
     // MOT 条目里,同名同版本的普通 jar 优先于明确标记为 NKX 的变体。
-    // 只处理插件名前缀同分的情况,不覆盖模块/目标明确匹配,也不隐藏 NKX 下载。
     if primary_score == PREFIXED_PLUGIN_JAR_SCORE
-        && targets.first().is_some_and(|target| target == "nkmot")
-        && let Some((stem, suffix)) = jar_stem(&selected[primary].name).rsplit_once('-')
+        && context
+            .targets
+            .first()
+            .is_some_and(|target| target == "nkmot")
+        && let Some((stem, suffix)) = jar_stem(&files[primary].filename).rsplit_once('-')
         && (suffix.eq_ignore_ascii_case("nkx") || suffix.eq_ignore_ascii_case("nukkitx"))
-        && let Some(sibling) = selected
+        && let Some(sibling) = files
             .iter()
-            .position(|asset| jar_stem(&asset.name).eq_ignore_ascii_case(stem))
+            .position(|file| jar_stem(&file.filename).eq_ignore_ascii_case(stem))
     {
-        primary = sibling;
+        return sibling;
     }
+    primary
+}
 
-    // 有其它平台产物被剔除、剩下的又全是引擎/依赖 jar,且没有任何文件能与
-    // 插件/模块/目标关联:该 release 没有本模块的插件本体,不产出版本。
-    // primary_score > 1 说明至少有一个文件是插件本体的候选,不能丢。
-    if selected.len() < installable.len()
-        && primary_score == 1
-        && selected
-            .iter()
-            .all(|asset| is_auxiliary_jar(jar_stem(&asset.name)))
-    {
-        return Vec::new();
-    }
-
-    // primary 放到第一位:前端多处用 files[0] 兜底,避免出现两个“主文件”。
-    let mut ordered: Vec<&ReleaseAsset> = Vec::with_capacity(selected.len());
-    ordered.push(selected[primary]);
-    for (index, asset) in selected.iter().enumerate() {
-        if index != primary {
-            ordered.push(asset);
+pub(crate) fn release_version_files(release: &Release, context: &JarContext) -> Vec<VersionFile> {
+    let own_names: Vec<String> = jar_camel_tokens(context.plugin_name)
+        .into_iter()
+        .chain(jar_camel_tokens(context.repo_name))
+        .collect();
+    let mut files = Vec::new();
+    let mut companions = Vec::new();
+    let mut removed_foreign = false;
+    let module = module_key_from_manifest_path(context.manifest_path);
+    let tokens = module_jar_tokens(context.manifest_path);
+    let platform_plugin = !module.is_empty()
+        && jar_name_matches_platform_suffix(context.plugin_name, context.repo_name);
+    for asset in &release.assets {
+        let stem = jar_stem(&asset.name);
+        if !is_installable_jar(&asset.name)
+            || is_server_runtime_jar(stem, context.plugin_name, context.repo_name)
+        {
+            continue;
         }
-    }
-
-    ordered
-        .iter()
-        .enumerate()
-        .map(|(index, asset)| VersionFile {
+        if is_foreign_platform_jar(stem, &own_names) {
+            removed_foreign = true;
+            continue;
+        }
+        let file = VersionFile {
             filename: asset.name.clone(),
             url: asset.browser_download_url.clone(),
             size: asset.size,
-            primary: index == 0,
+            primary: false,
             sha256: sha256_from_digest(asset.digest.as_deref()),
-        })
-        .collect()
+        };
+        // 共用仓库名前缀不足以证明归属，只有已知附属包可以跟随平台插件下载。
+        if platform_plugin
+            && !jar_matches_tokens(stem, &tokens)
+            && !context.matches_name(stem)
+            && stem.strip_prefix(context.repo_name).is_some_and(|suffix| {
+                jar_name_matches(suffix, "api") || jar_name_matches(suffix, "renderer")
+            })
+            && !TARGET_IDS
+                .iter()
+                .any(|target| jar_matches_target(stem, target))
+        {
+            companions.push(file);
+        } else {
+            files.push(file);
+        }
+    }
+    if context.is_multi_module || !module.is_empty() {
+        context.filter_module_files(&mut files);
+    }
+    if files.is_empty() {
+        return files;
+    }
+    let primary = release_primary(&files, context);
+    if removed_foreign
+        && context.primary_score(&files[primary].filename) == 1
+        && files
+            .iter()
+            .all(|file| is_auxiliary_jar(jar_stem(&file.filename)))
+    {
+        return Vec::new();
+    }
+    // 前端用 files[0] 兜底，其他文件保持原始顺序。
+    files[..=primary].rotate_right(1);
+    files[0].primary = true;
+    files.extend(companions);
+    files
 }
 
-/// update 的版本消失复查与 builder 共用同一判定,避免两套口径分叉。
-pub(crate) fn release_has_module_files(
-    release: &Release,
-    plugin_name: &str,
-    repo_name: &str,
-    manifest_path: &str,
-    targets: &[String],
-) -> bool {
-    !release_version_files(release, plugin_name, repo_name, manifest_path, targets).is_empty()
-}
-
-fn nukkit_yml_to_plugin(
-    yml: crate::nukkit::NukkitPluginYml,
-    repo: &Repository,
-    releases: &[Release],
-    readme: &str,
-    license: &License,
-    owner: &str,
-    repo_name: &str,
-    branch: &str,
-    contributors: &[Contributor],
-    icon_url: &str,
-    repo_gallery: Vec<GalleryItem>,
-    categories: &[String],
-    manifest_path: &str,
-    target_detection: &TargetDetection,
-    is_multi_module: bool,
-    tree: &[GitTreeEntry],
-) -> Option<Plugin> {
-    let ctx = PostProcessContext {
-        owner,
-        repo: repo_name,
-        branch,
-    };
-
-    let (processed_readme, mut gallery) = process_readme(readme, &ctx, tree);
-    gallery.extend(repo_gallery);
-
-    let authors = resolve_authors(repo, contributors);
-
-    let mut all_dependencies: Vec<Dependency> = yml
-        .depend
-        .iter()
-        .map(|name| Dependency {
-            plugin_id: name.clone(),
-            version_range: String::new(),
-            dependency_type: "required".to_string(),
-        })
-        .collect();
-
-    all_dependencies.extend(yml.softdepend.iter().map(|name| Dependency {
-        plugin_id: name.clone(),
-        version_range: String::new(),
-        dependency_type: "optional".to_string(),
-    }));
-
-    // Handle placeholder names by falling back to repo name
-    let plugin_name = if is_placeholder(&yml.name) || yml.name.trim().is_empty() {
-        debug!(
-            repo = %repo.full_name,
-            original = %yml.name,
-            "Using repo name as fallback for placeholder"
-        );
-        repo_name.to_string()
-    } else {
-        yml.name.trim().to_string()
-    };
-
+fn plugin_versions(data: &RepositoryBuild, jars: &JarContext) -> Vec<Version> {
+    let repo = data.repo;
     // Build versions from releases;草稿 release 没有发布时间,也不可安装。
     // GitHub 返回顺序不是发布时间顺序,这里统一按 published_at 倒序。
-    let mut versions: Vec<Version> = releases
+    let mut versions: Vec<Version> = data
+        .releases
         .iter()
         .filter(|release| !release.draft)
         .filter_map(|release| {
-            let files = release_version_files(
-                release,
-                &plugin_name,
-                repo_name,
-                manifest_path,
-                &target_detection.targets,
-            );
+            let files = release_version_files(release, jars);
 
             if files.is_empty() {
                 debug!(
@@ -1290,23 +1832,9 @@ fn nukkit_yml_to_plugin(
             })
         })
         .collect();
-    let api_version = yml
-        .api
-        .primary()
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty() && !is_placeholder(v))
-        .unwrap_or_else(|| "unknown".to_string());
-
     // motci CI 快照:GitHub 数据为准,motci 命中的仓库追加一条快照下载版本
     if let Some(build) = crate::jenkins::jenkins_index().get(&repo.full_name)
-        && let Some(snapshot) = compose_motci_snapshot(
-            build,
-            &plugin_name,
-            repo_name,
-            manifest_path,
-            &target_detection.targets,
-            is_multi_module,
-        )
+        && let Some(snapshot) = compose_motci_snapshot(build, jars)
         && versions.iter().all(|v| v.version != snapshot.version)
     {
         debug!(
@@ -1319,6 +1847,58 @@ fn nukkit_yml_to_plugin(
     // 快照也参与排序,最终 versions 始终按发布时间倒序。
     sort_versions_newest_first(&mut versions);
 
+    versions
+}
+
+fn plugin_dependencies(yml: &crate::nukkit::NukkitPluginYml) -> Vec<Dependency> {
+    let mut all_dependencies: Vec<Dependency> = yml
+        .depend
+        .iter()
+        .map(|name| Dependency {
+            plugin_id: name.clone(),
+            version_range: String::new(),
+            dependency_type: "required".to_string(),
+        })
+        .collect();
+
+    all_dependencies.extend(yml.softdepend.iter().map(|name| Dependency {
+        plugin_id: name.clone(),
+        version_range: String::new(),
+        dependency_type: "optional".to_string(),
+    }));
+
+    all_dependencies
+}
+
+fn nukkit_yml_to_plugin(
+    data: &RepositoryBuild,
+    (manifest_path, yml): (String, crate::nukkit::NukkitPluginYml),
+    target_detection: TargetDetection,
+) -> Plugin {
+    let repo = data.repo;
+    let repo_name = data.context.repo;
+    let (processed_readme, mut gallery) = process_readme(&data.readme, &data.context, &data.tree);
+    gallery.extend_from_slice(&data.gallery);
+    let plugin_name = if is_placeholder(&yml.name) || yml.name.trim().is_empty() {
+        repo_name.to_string()
+    } else {
+        yml.name.trim().to_string()
+    };
+    let jars = JarContext {
+        plugin_name: &plugin_name,
+        repo_name,
+        manifest_path: &manifest_path,
+        targets: &target_detection.targets,
+        is_multi_module: data.is_multi_module,
+    };
+    let versions = plugin_versions(data, &jars);
+    let api_version = yml
+        .api
+        .primary()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty() && !is_placeholder(v))
+        .unwrap_or_else(|| "unknown".to_string());
+
     let summary = match yml.description.as_deref().map(str::trim) {
         Some(text) if !text.is_empty() && !is_placeholder(text) => text.to_string(),
         _ => repo
@@ -1329,8 +1909,8 @@ fn nukkit_yml_to_plugin(
             .to_string(),
     };
 
-    Some(Plugin {
-        id: build_plugin_id(owner, repo_name, manifest_path, is_multi_module),
+    Plugin {
+        id: build_plugin_id(&repo.full_name, &manifest_path, data.is_multi_module),
         name: plugin_name,
         source: repo.html_url.clone(),
         targets: target_detection.targets.clone(),
@@ -1339,13 +1919,13 @@ fn nukkit_yml_to_plugin(
             .first()
             .cloned()
             .unwrap_or_default(),
-        manifest_path: manifest_path.to_string(),
+        manifest_path,
         detection_confidence: target_detection.confidence.as_str().to_string(),
         summary,
         description: processed_readme,
-        authors,
-        categories: categories.to_vec(),
-        license: license.clone(),
+        authors: resolve_authors(repo, &data.contributors),
+        categories: data.categories.clone(),
+        license: data.license.clone(),
         links: yml.website.as_ref().map(|w| Links {
             homepage: w.clone(),
             wiki: String::new(),
@@ -1354,35 +1934,30 @@ fn nukkit_yml_to_plugin(
         downloads: 0,
         stars: repo.stargazers_count,
         created_at: parse_timestamp(&repo.created_at),
-        updated_at: project_updated_timestamp(repo, releases),
-        icon_url: icon_url.to_string(),
+        updated_at: project_updated_timestamp(repo, &data.releases),
+        icon_url: data.icon_url.clone(),
         gallery,
         versions,
         api_version,
         server_version: String::new(),
-        dependencies: all_dependencies,
+        dependencies: plugin_dependencies(&yml),
         pending: false,
         preserved_fields: Default::default(),
-    })
-}
-
-fn detect_categories(repo: &Repository, readme: &str, options: BuildOptions) -> Vec<String> {
-    detect_categories_with_classifier(repo, readme, options, crate::ai::classify_readme_categories)
+    }
 }
 
 fn detect_categories_with_classifier<F>(
     repo: &Repository,
-    readme: &str,
-    options: BuildOptions,
+    options: &BuildOptions,
     classify_readme_categories: F,
 ) -> Vec<String>
 where
-    F: FnOnce(&str, &[&str]) -> Vec<String>,
+    F: FnOnce(&[&str]) -> Vec<String>,
 {
     let topic_categories = categories_from_topics(&repo.topics);
 
-    if options.allow_ai_categories && crate::ai::category_classification_enabled() {
-        let ai_categories = classify_readme_categories(readme, CATEGORIES);
+    if options.updating.is_none() && crate::ai::category_classification_enabled() {
+        let ai_categories = classify_readme_categories(CATEGORIES);
         return combine_categories(topic_categories, ai_categories);
     }
 
@@ -1415,18 +1990,29 @@ fn combine_categories(topic_categories: Vec<String>, ai_categories: Vec<String>)
 #[cfg(test)]
 mod tests {
     use super::{
-        BuildOptions, build_plugin_id, categories_from_topics, combine_categories,
-        compose_motci_snapshot, detect_categories_with_classifier,
-        detect_targets_from_build_content, detect_targets_from_topics, find_build_file_paths,
-        group_manifest_paths, is_annotation_manifest_path, is_plugin_manifest_path,
-        jar_display_name, jar_name_matches, manifest_implied_targets,
+        BuildOptions, JarContext, MissingTarget, TargetInputs, build_plugin_id,
+        categories_from_topics, combine_categories, compose_motci_snapshot,
+        detect_categories_with_classifier, detect_targets_from_build_content,
+        detect_targets_from_topics, find_build_file_paths, group_manifest_paths,
+        is_annotation_manifest_path, is_plugin_manifest_path, is_server_runtime_jar,
+        jar_display_name, jar_matches_target, jar_name_matches, manifest_implied_targets,
         module_key_from_manifest_path, ordered_manifest_candidates, parse_timestamp,
-        project_updated_timestamp, release_version_files, resolve_authors,
+        project_updated_timestamp, release_version_files, resolve_authors, resolve_module_targets,
         select_primary_manifest_path, sha256_from_digest, sort_versions_newest_first,
     };
     use crate::github::{Contributor, GitTreeEntry, Owner, Release, ReleaseAsset, Repository};
     use crate::jenkins::JenkinsBuildInfo;
-    use crate::plugin::Version;
+    use crate::plugin::{Plugin, Version};
+
+    fn existing_plugin(path: &str) -> Plugin {
+        serde_json::from_value(serde_json::json!({
+            "id": build_plugin_id("owner/repo", path, true),
+            "name": "Game",
+            "source": "https://github.com/owner/repo",
+            "manifest_path": path,
+        }))
+        .unwrap()
+    }
 
     fn motci_build(job_url: &str, artifacts: &[(&str, &str)]) -> JenkinsBuildInfo {
         JenkinsBuildInfo {
@@ -1516,11 +2102,13 @@ mod tests {
 
         let snapshot = compose_motci_snapshot(
             &build,
-            "Radio",
-            "Radio",
-            "src/main/resources/plugin.yml",
-            &["nkx".to_string()],
-            false,
+            &JarContext {
+                plugin_name: "Radio",
+                repo_name: "Radio",
+                manifest_path: "src/main/resources/plugin.yml",
+                targets: &["nkx".to_string()],
+                is_multi_module: false,
+            },
         )
         .expect("snapshot");
 
@@ -1551,11 +2139,13 @@ mod tests {
 
         let snapshot = compose_motci_snapshot(
             &build,
-            "Foo",
-            "Foo",
-            "src/main/resources/plugin.yml",
-            &["nkx".to_string()],
-            false,
+            &JarContext {
+                plugin_name: "Foo",
+                repo_name: "Foo",
+                manifest_path: "src/main/resources/plugin.yml",
+                targets: &["nkx".to_string()],
+                is_multi_module: false,
+            },
         )
         .expect("snapshot");
         assert_eq!(snapshot.files.len(), 1);
@@ -1575,11 +2165,13 @@ mod tests {
         );
         let snapshot = compose_motci_snapshot(
             &single,
-            "Foo",
-            "Foo",
-            "src/main/resources/plugin.yml",
-            &["nkx".to_string()],
-            false,
+            &JarContext {
+                plugin_name: "Foo",
+                repo_name: "Foo",
+                manifest_path: "src/main/resources/plugin.yml",
+                targets: &["nkx".to_string()],
+                is_multi_module: false,
+            },
         )
         .expect("snapshot");
         assert_eq!(snapshot.files.len(), 1);
@@ -1595,11 +2187,13 @@ mod tests {
         );
         let snapshot = compose_motci_snapshot(
             &multi,
-            "Coin",
-            "MultiRepo",
-            "coin/src/main/resources/plugin.yml",
-            &["nkx".to_string()],
-            true,
+            &JarContext {
+                plugin_name: "Coin",
+                repo_name: "MultiRepo",
+                manifest_path: "coin/src/main/resources/plugin.yml",
+                targets: &["nkx".to_string()],
+                is_multi_module: true,
+            },
         )
         .expect("snapshot");
         assert_eq!(snapshot.files.len(), 1);
@@ -1621,11 +2215,13 @@ mod tests {
 
         let snapshot = compose_motci_snapshot(
             &build,
-            "DCurrency",
-            "MultiRepo",
-            "dcurrency/src/main/resources/plugin.yml",
-            &["nkx".to_string()],
-            true,
+            &JarContext {
+                plugin_name: "DCurrency",
+                repo_name: "MultiRepo",
+                manifest_path: "dcurrency/src/main/resources/plugin.yml",
+                targets: &["nkx".to_string()],
+                is_multi_module: true,
+            },
         )
         .expect("snapshot");
         assert_eq!(snapshot.files.len(), 1);
@@ -1647,11 +2243,13 @@ mod tests {
         assert!(
             compose_motci_snapshot(
                 &build,
-                "Coin",
-                "MultiRepo",
-                "coin/src/main/resources/plugin.yml",
-                &["nkx".to_string()],
-                true,
+                &JarContext {
+                    plugin_name: "Coin",
+                    repo_name: "MultiRepo",
+                    manifest_path: "coin/src/main/resources/plugin.yml",
+                    targets: &["nkx".to_string()],
+                    is_multi_module: true
+                }
             )
             .is_none()
         );
@@ -1666,11 +2264,13 @@ mod tests {
 
         let snapshot = compose_motci_snapshot(
             &build,
-            "MultiRepo",
-            "MultiRepo",
-            "src/main/resources/plugin.yml",
-            &["nkx".to_string()],
-            true,
+            &JarContext {
+                plugin_name: "MultiRepo",
+                repo_name: "MultiRepo",
+                manifest_path: "src/main/resources/plugin.yml",
+                targets: &["nkx".to_string()],
+                is_multi_module: true,
+            },
         )
         .expect("snapshot");
 
@@ -1687,11 +2287,13 @@ mod tests {
 
         let snapshot = compose_motci_snapshot(
             &build,
-            "ShitBotNukkit",
-            "ShitBot",
-            "modules/platforms/nukkit/src/main/resources/plugin.yml",
-            &["nkmot".to_string()],
-            true,
+            &JarContext {
+                plugin_name: "ShitBotNukkit",
+                repo_name: "ShitBot",
+                manifest_path: "modules/platforms/nukkit/src/main/resources/plugin.yml",
+                targets: &["nkmot".to_string()],
+                is_multi_module: true,
+            },
         )
         .expect("snapshot");
 
@@ -1704,11 +2306,13 @@ mod tests {
         assert!(
             compose_motci_snapshot(
                 &build,
-                "Foo",
-                "Foo",
-                "src/main/resources/plugin.yml",
-                &["nkx".to_string()],
-                false,
+                &JarContext {
+                    plugin_name: "Foo",
+                    repo_name: "Foo",
+                    manifest_path: "src/main/resources/plugin.yml",
+                    targets: &["nkx".to_string()],
+                    is_multi_module: false
+                }
             )
             .is_none()
         );
@@ -2174,9 +2778,11 @@ mod tests {
 
         let categories = detect_categories_with_classifier(
             &repo,
-            "README",
-            BuildOptions::without_ai_categories(),
-            |_, _| panic!("AI classifier should not be called for update builds"),
+            &BuildOptions {
+                updating: Some(&existing_plugin("game/src/main/resources/plugin.yml")),
+                ..Default::default()
+            },
+            |_| panic!("AI classifier should not be called for update builds"),
         );
 
         assert_eq!(categories, vec!["economy"]);
@@ -2185,13 +2791,12 @@ mod tests {
     #[test]
     fn uses_module_suffix_for_multi_module_plugin_ids() {
         assert_eq!(
-            build_plugin_id("owner", "repo", "src/main/resources/plugin.yml", false),
+            build_plugin_id("owner/repo", "src/main/resources/plugin.yml", false),
             "owner/repo"
         );
         assert_eq!(
             build_plugin_id(
-                "owner",
-                "repo",
+                "owner/repo",
                 "modules/economy/src/main/resources/plugin.yml",
                 true,
             ),
@@ -2285,10 +2890,13 @@ mod tests {
 
         let files = release_version_files(
             &release,
-            "Thing",
-            "thing-repo",
-            "src/main/resources/plugin.yml",
-            &["nkx".to_string(), "nkmot".to_string()],
+            &JarContext {
+                plugin_name: "Thing",
+                repo_name: "thing-repo",
+                manifest_path: "src/main/resources/plugin.yml",
+                targets: &["nkx".to_string(), "nkmot".to_string()],
+                is_multi_module: false,
+            },
         );
 
         let names: Vec<&str> = files.iter().map(|file| file.filename.as_str()).collect();
@@ -2312,10 +2920,13 @@ mod tests {
 
         let files = release_version_files(
             &release,
-            "KraftLink",
-            "KraftLink",
-            "nukkit/src/main/resources/nukkit.yml",
-            &["nkx".to_string(), "nkmot".to_string(), "pnx".to_string()],
+            &JarContext {
+                plugin_name: "KraftLink",
+                repo_name: "KraftLink",
+                manifest_path: "nukkit/src/main/resources/nukkit.yml",
+                targets: &["nkx".to_string(), "nkmot".to_string(), "pnx".to_string()],
+                is_multi_module: true,
+            },
         );
 
         let names: Vec<&str> = files.iter().map(|file| file.filename.as_str()).collect();
@@ -2335,13 +2946,57 @@ mod tests {
 
         let files = release_version_files(
             &release,
-            "LuckPerms",
-            "LuckPerms",
-            "nukkit/loader/src/main/resources/plugin.yml",
-            &["nkx".to_string(), "nkmot".to_string()],
+            &JarContext {
+                plugin_name: "LuckPerms",
+                repo_name: "LuckPerms",
+                manifest_path: "nukkit/loader/src/main/resources/plugin.yml",
+                targets: &["nkx".to_string(), "nkmot".to_string()],
+                is_multi_module: true,
+            },
         );
 
         assert!(files.is_empty());
+    }
+
+    #[test]
+    fn repository_prefixed_module_jar_is_not_an_attachment() {
+        for module in ["FrostPlugin", "FrostApi"] {
+            let filename = format!("{module}-1.jar");
+            let release = release_with_assets("1", &[(&filename, 10)]);
+            let files = release_version_files(
+                &release,
+                &JarContext {
+                    plugin_name: "FrostNukkit",
+                    repo_name: "Frost",
+                    manifest_path: &format!("{module}/src/main/resources/plugin.yml"),
+                    targets: &["nkx".into()],
+                    is_multi_module: true,
+                },
+            );
+            assert_eq!(files.len(), 1, "{module}");
+            assert_eq!(files[0].filename, filename);
+            assert!(files[0].primary);
+        }
+    }
+
+    #[test]
+    fn siblings_with_a_common_prefix_are_not_release_attachments() {
+        for main in ["Foo-Nukkit-1.jar", "FooNukkit-1.jar"] {
+            let release = release_with_assets("1", &[("FooEconomy-1.jar", 20), (main, 10)]);
+            let files = release_version_files(
+                &release,
+                &JarContext {
+                    plugin_name: "FooNukkit",
+                    repo_name: "Foo",
+                    manifest_path: "nukkit/src/main/resources/plugin.yml",
+                    targets: &["nkx".into()],
+                    is_multi_module: true,
+                },
+            );
+            assert_eq!(files.len(), 1);
+            assert_eq!(files[0].filename, main);
+            assert!(files[0].primary);
+        }
     }
 
     #[test]
@@ -2360,10 +3015,13 @@ mod tests {
 
         let files = release_version_files(
             &release,
-            "ShitBotNukkit",
-            "ShitBot",
-            "modules/platforms/nukkit/src/main/resources/plugin.yml",
-            &["nkmot".to_string()],
+            &JarContext {
+                plugin_name: "ShitBotNukkit",
+                repo_name: "ShitBot",
+                manifest_path: "modules/platforms/nukkit/src/main/resources/plugin.yml",
+                targets: &["nkmot".to_string()],
+                is_multi_module: true,
+            },
         );
 
         let names: Vec<&str> = files.iter().map(|file| file.filename.as_str()).collect();
@@ -2392,10 +3050,13 @@ mod tests {
 
         let files = release_version_files(
             &release,
-            "Whitelister",
-            "Whitelister",
-            "src/main/resources/plugin.yml",
-            &["nkx".to_string(), "nkmot".to_string(), "pnx".to_string()],
+            &JarContext {
+                plugin_name: "Whitelister",
+                repo_name: "Whitelister",
+                manifest_path: "src/main/resources/plugin.yml",
+                targets: &["nkx".to_string(), "nkmot".to_string(), "pnx".to_string()],
+                is_multi_module: false,
+            },
         );
 
         assert_eq!(files.len(), 2);
@@ -2411,10 +3072,13 @@ mod tests {
         for assets in [[nkx, mot], [mot, nkx]] {
             let files = release_version_files(
                 &release_with_assets("v2.5.2", &assets),
-                "RsNPC",
-                "RsNPC",
-                "src/main/resources/plugin.yml",
-                &["nkmot".to_string()],
+                &JarContext {
+                    plugin_name: "RsNPC",
+                    repo_name: "RsNPC",
+                    manifest_path: "src/main/resources/plugin.yml",
+                    targets: &["nkmot".to_string()],
+                    is_multi_module: false,
+                },
             );
 
             assert_eq!(files.len(), 2);
@@ -2442,10 +3106,13 @@ mod tests {
         ] {
             let files = release_version_files(
                 &release,
-                "RsNPC",
-                "RsNPC",
-                "src/main/resources/plugin.yml",
-                &[target.to_string()],
+                &JarContext {
+                    plugin_name: "RsNPC",
+                    repo_name: "RsNPC",
+                    manifest_path: "src/main/resources/plugin.yml",
+                    targets: &[target.to_string()],
+                    is_multi_module: false,
+                },
             );
 
             assert_eq!(files.len(), 3);
@@ -2460,10 +3127,13 @@ mod tests {
         for assets in [vec![nkx], vec![nkx, ("RsNPC-2.5.1.jar", 10)]] {
             let files = release_version_files(
                 &release_with_assets("v2.5.2", &assets),
-                "RsNPC",
-                "RsNPC",
-                "src/main/resources/plugin.yml",
-                &["nkmot".to_string()],
+                &JarContext {
+                    plugin_name: "RsNPC",
+                    repo_name: "RsNPC",
+                    manifest_path: "src/main/resources/plugin.yml",
+                    targets: &["nkmot".to_string()],
+                    is_multi_module: false,
+                },
             );
 
             assert_eq!(files.len(), assets.len());
@@ -2481,10 +3151,13 @@ mod tests {
 
         let files = release_version_files(
             &release,
-            "Unrelated",
-            "unrelated-repo",
-            "src/main/resources/plugin.yml",
-            &["nkx".to_string()],
+            &JarContext {
+                plugin_name: "Unrelated",
+                repo_name: "unrelated-repo",
+                manifest_path: "src/main/resources/plugin.yml",
+                targets: &["nkx".to_string()],
+                is_multi_module: false,
+            },
         );
 
         assert_eq!(files.len(), 2);
@@ -2505,10 +3178,13 @@ mod tests {
 
         let files = release_version_files(
             &release,
-            "KraftLink",
-            "KraftLink",
-            "nukkit/src/main/resources/nukkit.yml",
-            &["nkx".to_string()],
+            &JarContext {
+                plugin_name: "KraftLink",
+                repo_name: "KraftLink",
+                manifest_path: "nukkit/src/main/resources/nukkit.yml",
+                targets: &["nkx".to_string()],
+                is_multi_module: true,
+            },
         );
 
         let names: Vec<&str> = files.iter().map(|file| file.filename.as_str()).collect();
@@ -2529,10 +3205,13 @@ mod tests {
 
         let files = release_version_files(
             &release,
-            "HuHoBotPenguin",
-            "PenguinAgent",
-            "server/Nukkit/src/main/resources/plugin.yml",
-            &["nkx".to_string(), "nkmot".to_string()],
+            &JarContext {
+                plugin_name: "HuHoBotPenguin",
+                repo_name: "PenguinAgent",
+                manifest_path: "server/Nukkit/src/main/resources/plugin.yml",
+                targets: &["nkx".to_string(), "nkmot".to_string()],
+                is_multi_module: true,
+            },
         );
 
         assert!(files.is_empty());
@@ -2547,10 +3226,13 @@ mod tests {
 
         let files = release_version_files(
             &release,
-            "Engine",
-            "Engine",
-            "src/main/resources/plugin.yml",
-            &["nkx".to_string()],
+            &JarContext {
+                plugin_name: "Engine",
+                repo_name: "Engine",
+                manifest_path: "src/main/resources/plugin.yml",
+                targets: &["nkx".to_string()],
+                is_multi_module: false,
+            },
         );
 
         assert_eq!(files.len(), 1);
@@ -2563,10 +3245,13 @@ mod tests {
 
         let files = release_version_files(
             &release,
-            "PaperBridge",
-            "paperbridge",
-            "src/main/resources/plugin.yml",
-            &["nkx".to_string()],
+            &JarContext {
+                plugin_name: "PaperBridge",
+                repo_name: "paperbridge",
+                manifest_path: "src/main/resources/plugin.yml",
+                targets: &["nkx".to_string()],
+                is_multi_module: false,
+            },
         );
 
         assert_eq!(files.len(), 1);
@@ -2579,10 +3264,13 @@ mod tests {
 
         let files = release_version_files(
             &release,
-            "Thing",
-            "thing",
-            "src/main/resources/plugin.yml",
-            &["nkx".to_string()],
+            &JarContext {
+                plugin_name: "Thing",
+                repo_name: "thing",
+                manifest_path: "src/main/resources/plugin.yml",
+                targets: &["nkx".to_string()],
+                is_multi_module: false,
+            },
         );
 
         assert!(files.is_empty());
@@ -2597,10 +3285,13 @@ mod tests {
 
         let files = release_version_files(
             &release,
-            "PaperChat",
-            "PaperChat",
-            "nukkit/src/main/resources/plugin.yml",
-            &["nkx".to_string()],
+            &JarContext {
+                plugin_name: "PaperChat",
+                repo_name: "PaperChat",
+                manifest_path: "nukkit/src/main/resources/plugin.yml",
+                targets: &["nkx".to_string()],
+                is_multi_module: true,
+            },
         );
 
         assert_eq!(files.len(), 1);
@@ -2645,5 +3336,1300 @@ mod tests {
         assert!(!is_plugin_manifest_path(
             "src/main/resources/not-plugin.yaml"
         ));
+    }
+
+    #[test]
+    fn ngifts_modules_resolve_only_their_own_runtime_and_primary_jar() {
+        let catalog = r#"
+            [libraries]
+            mot = "com.nukkit-mot:nukkit-mot:1.26.70-R1"
+            lumi = "com.koshakmine:Lumi:1.6.10-SNAPSHOT"
+        "#;
+        let root_build = "configure(listOf(project(\":plugin-lumi\"), project(\":plugin-mot\")))";
+        let topics = vec!["nukkit-plugin".to_string()];
+
+        let mot_targets = resolve_module_targets(TargetInputs {
+            topics: &topics,
+            is_submodule: true,
+            manifest_paths: &["plugin-mot/src/main/resources/plugin.yml".to_string()],
+            module_builds: &["compileOnly(libs.mot)".to_string()],
+            root_builds: &[root_build.to_string()],
+            catalog_toml: Some(catalog),
+        })
+        .expect("mot targets");
+        assert_eq!(mot_targets.targets, vec!["nkmot"]);
+
+        let lumi_targets = resolve_module_targets(TargetInputs {
+            topics: &topics,
+            is_submodule: true,
+            manifest_paths: &["plugin-lumi/src/main/resources/plugin.yml".to_string()],
+            module_builds: &["compileOnly(libs.lumi)".to_string()],
+            root_builds: &[root_build.to_string()],
+            catalog_toml: Some(catalog),
+        })
+        .expect("lumi targets");
+        assert_eq!(lumi_targets.targets, vec!["lumi"]);
+
+        let release = release_with_assets(
+            "1.3.0",
+            &[
+                ("NGifts-1.3.0-Lumi.jar", 78647),
+                ("NGifts-1.3.0-NukkitMOT.jar", 75179),
+            ],
+        );
+        let mot_files = release_version_files(
+            &release,
+            &JarContext {
+                plugin_name: "NGifts",
+                repo_name: "NGifts",
+                manifest_path: "plugin-mot/src/main/resources/plugin.yml",
+                targets: &mot_targets.targets,
+                is_multi_module: true,
+            },
+        );
+        assert_eq!(mot_files[0].filename, "NGifts-1.3.0-NukkitMOT.jar");
+        assert!(mot_files[0].primary);
+        assert_eq!(mot_files.iter().filter(|f| f.primary).count(), 1);
+
+        let lumi_files = release_version_files(
+            &release,
+            &JarContext {
+                plugin_name: "NGifts",
+                repo_name: "NGifts",
+                manifest_path: "plugin-lumi/src/main/resources/plugin.yml",
+                targets: &lumi_targets.targets,
+                is_multi_module: true,
+            },
+        );
+        assert_eq!(lumi_files[0].filename, "NGifts-1.3.0-Lumi.jar");
+        assert!(lumi_files[0].primary);
+    }
+
+    #[test]
+    fn foreign_only_submodules_are_not_claimed_via_repo_topics() {
+        let topics = vec!["nukkit-plugin".to_string(), "bukkit-plugin".to_string()];
+        let bukkit = resolve_module_targets(TargetInputs {
+            topics: &topics,
+            is_submodule: true,
+            manifest_paths: &["bukkit/src/main/resources/plugin.yml".to_string()],
+            module_builds: &[
+                "<groupId>org.spigotmc</groupId><artifactId>spigot-api</artifactId>".to_string(),
+            ],
+            root_builds: &[
+                "<modules><module>nukkit</module><module>bukkit</module></modules>".to_string(),
+            ],
+            catalog_toml: None,
+        });
+        assert!(bukkit.is_err());
+
+        // 模块目录名是 bukkit 也不能豁免 Bukkit JAR 的平台过滤
+        let bukkit_files = release_version_files(
+            &release_with_assets("1.0.5", &[("discordrelay-bukkit-1.0.5.jar", 10)]),
+            &JarContext {
+                plugin_name: "DiscordRelay",
+                repo_name: "DiscordRelay",
+                manifest_path: "bukkit/src/main/resources/plugin.yml",
+                targets: &["nkx".to_string(), "nkmot".to_string()],
+                is_multi_module: true,
+            },
+        );
+        assert!(bukkit_files.is_empty());
+
+        let waterdog = resolve_module_targets(TargetInputs {
+            topics: &["nukkit-plugin".to_string(), "waterdogpe-plugin".to_string()],
+            is_submodule: true,
+            manifest_paths: &["yrdatabase-waterdog/src/main/resources/plugin.yml".to_string()],
+            module_builds: &["compileOnly 'dev.waterdog.waterdogpe:waterdog:2.0.3'".to_string()],
+            root_builds: &[
+                "def shadedModules = ['yrdatabase-nukkit', 'yrdatabase-waterdog']".to_string(),
+            ],
+            catalog_toml: None,
+        });
+        assert_eq!(waterdog.unwrap_err(), MissingTarget::ForeignRuntime);
+
+        // 同仓库真正的 Nukkit 子模块不受仓库混合 topic 影响
+        let nukkit = resolve_module_targets(TargetInputs {
+            topics: &topics,
+            is_submodule: true,
+            manifest_paths: &["nukkit/src/main/resources/plugin.yml".to_string()],
+            module_builds: &["compileOnly 'cn.nukkit:nukkit:1.0-SNAPSHOT'".to_string()],
+            root_builds: &[],
+            catalog_toml: None,
+        })
+        .expect("nukkit module targets");
+        assert_eq!(nukkit.targets, vec!["nkx", "nkmot"]);
+    }
+
+    #[test]
+    fn non_root_module_falls_back_to_root_build_only_when_untyped() {
+        let resolved = resolve_module_targets(TargetInputs {
+            topics: &["nukkit-plugin".to_string()],
+            is_submodule: true,
+            manifest_paths: &["nukkit-module/src/main/resources/plugin.yml".to_string()],
+            module_builds: &["compileOnly(project(\":core\"))".to_string()],
+            root_builds: &[
+                "subprojects { dependencies { compileOnly 'cn.nukkit:nukkit:MOT' } }".to_string(),
+            ],
+            catalog_toml: None,
+        })
+        .expect("root build fallback");
+        assert_eq!(resolved.targets, vec!["nkx", "nkmot"]);
+    }
+
+    #[test]
+    fn pnxrtp_does_not_claim_terra_or_powernukkitx_server_jars() {
+        let release = release_with_assets(
+            "PNX-Terra-ConfigPack",
+            &[
+                ("PNX-Terra-1.0.0.jar", 11_359_699),
+                ("powernukkitx.jar", 93_876_523),
+            ],
+        );
+        // 该仓库只有一个清单且在 PNXRTP/ 子目录,is_multi_module 为 false 也不能放行 Terra JAR
+        let files = release_version_files(
+            &release,
+            &JarContext {
+                plugin_name: "PNXRTP",
+                repo_name: "PNXRTP",
+                manifest_path: "PNXRTP/src/main/resources/plugin.yml",
+                targets: &["pnx".to_string()],
+                is_multi_module: false,
+            },
+        );
+        assert!(files.is_empty());
+
+        // 单模块插件也不应把服务端本体当插件包,或压过插件本体
+        let single = release_version_files(
+            &release_with_assets(
+                "v1.0",
+                &[("powernukkitx.jar", 93_876_523), ("Foo-1.0.jar", 20_000)],
+            ),
+            &JarContext {
+                plugin_name: "Foo",
+                repo_name: "Foo",
+                manifest_path: "src/main/resources/plugin.yml",
+                targets: &["pnx".to_string()],
+                is_multi_module: false,
+            },
+        );
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].filename, "Foo-1.0.jar");
+    }
+
+    #[test]
+    fn example_module_does_not_claim_main_module_release_jar() {
+        let release = release_with_assets("0.1.0", &[("CommandRoute-0.1.0.jar", 21_334)]);
+        let example_files = release_version_files(
+            &release,
+            &JarContext {
+                plugin_name: "ExamplePlugin",
+                repo_name: "CommandRoute",
+                manifest_path: "example/src/main/resources/plugin.yml",
+                targets: &["nkmot".to_string(), "nkx".to_string()],
+                is_multi_module: true,
+            },
+        );
+        assert!(example_files.is_empty());
+
+        // 同仓库的根模块仍能正常认领主产物
+        let root_files = release_version_files(
+            &release,
+            &JarContext {
+                plugin_name: "CommandRoute",
+                repo_name: "CommandRoute",
+                manifest_path: "src/main/resources/plugin.yml",
+                targets: &["nkmot".to_string(), "nkx".to_string()],
+                is_multi_module: true,
+            },
+        );
+        assert_eq!(root_files.len(), 1);
+        assert!(root_files[0].primary);
+    }
+
+    #[test]
+    fn motci_waterdog_module_ignores_nukkit_jar_even_with_stale_targets() {
+        let build = motci_build(
+            "https://motci.cn/job/YRDatabase/",
+            &[
+                (
+                    "yrdatabase-nukkit-2.0.0.jar",
+                    "yrdatabase-nukkit/build/libs/yrdatabase-nukkit-2.0.0.jar",
+                ),
+                (
+                    "yrdatabase-waterdog.jar",
+                    "yrdatabase-waterdog/build/libs/yrdatabase-waterdog.jar",
+                ),
+            ],
+        );
+        // 故意传入旧数据中混入的 nkx/nkmot targets,验证 target 词不再污染模块认领
+        let snapshot = compose_motci_snapshot(
+            &build,
+            &JarContext {
+                plugin_name: "YRDatabase-Waterdog",
+                repo_name: "YRDatabase",
+                manifest_path: "yrdatabase-waterdog/src/main/resources/plugin.yml",
+                targets: &["nkmot".to_string(), "nkx".to_string()],
+                is_multi_module: true,
+            },
+        )
+        .expect("waterdog ci snapshot");
+
+        assert_eq!(snapshot.files.len(), 1);
+        assert_eq!(snapshot.files[0].filename, "yrdatabase-waterdog.jar");
+        assert!(snapshot.files[0].primary);
+    }
+
+    #[test]
+    fn motci_primary_uses_module_and_target_score_over_artifact_order() {
+        let build = motci_build(
+            "https://motci.cn/job/NGifts/",
+            &[
+                (
+                    "NGifts-1.3.0-Lumi.jar",
+                    "a/build/libs/NGifts-1.3.0-Lumi.jar",
+                ),
+                (
+                    "NGifts-1.3.0-NukkitMOT.jar",
+                    "b/build/libs/NGifts-1.3.0-NukkitMOT.jar",
+                ),
+            ],
+        );
+        let snapshot = compose_motci_snapshot(
+            &build,
+            &JarContext {
+                plugin_name: "NGifts",
+                repo_name: "NGifts",
+                manifest_path: "plugin-mot/src/main/resources/plugin.yml",
+                targets: &["nkmot".to_string()],
+                is_multi_module: true,
+            },
+        )
+        .expect("ci snapshot");
+
+        assert_eq!(snapshot.files[0].filename, "NGifts-1.3.0-NukkitMOT.jar");
+        assert!(snapshot.files[0].primary);
+        assert_eq!(snapshot.files.iter().filter(|f| f.primary).count(), 1);
+    }
+
+    #[test]
+    fn module_fallback_resolves_root_build_catalog_aliases() {
+        let catalog = r#"
+            [libraries]
+            mot = "com.nukkit-mot:nukkit-mot:1.26.70"
+            lumi = "com.koshakmine:Lumi:1.6.10-SNAPSHOT"
+        "#;
+        let root_build = "subprojects { dependencies { compileOnly(libs.mot) } }";
+
+        let targets = resolve_module_targets(TargetInputs {
+            topics: &["nukkit-plugin".to_string()],
+            is_submodule: true,
+            manifest_paths: &["plugin-mot/src/main/resources/plugin.yml".to_string()],
+            module_builds: &["compileOnly(project(\":api\"))".to_string()],
+            root_builds: &[root_build.to_string()],
+            catalog_toml: Some(catalog),
+        })
+        .expect("fallback should resolve catalog alias used by root build");
+
+        assert_eq!(targets.targets, vec!["nkmot"]);
+    }
+
+    #[test]
+    fn bukkit_only_modules_do_not_fall_back_to_root_nukkit_build() {
+        let root_build =
+            "project(\":nukkit\") { dependencies { compileOnly \"cn.nukkit:nukkit:1.0\" } }";
+        let manifest = ["plugin-bukkit/src/main/resources/plugin.yml".to_string()];
+
+        // 直接写 org.bukkit 坐标
+        assert!(
+            resolve_module_targets(TargetInputs {
+                topics: &["nukkit-plugin".to_string()],
+                is_submodule: true,
+                manifest_paths: &manifest,
+                module_builds: &["compileOnly 'org.bukkit:bukkit:1.20-R0.1'".to_string()],
+                root_builds: &[root_build.to_string()],
+                catalog_toml: None
+            })
+            .is_err()
+        );
+
+        // 通过 catalog 别名引用 Bukkit 坐标
+        let catalog = "[libraries]\nbukkit = \"org.bukkit:bukkit:1.20-R0.1\"";
+        assert!(
+            resolve_module_targets(TargetInputs {
+                topics: &["nukkit-plugin".to_string()],
+                is_submodule: true,
+                manifest_paths: &manifest,
+                module_builds: &["compileOnly(libs.bukkit)".to_string()],
+                root_builds: &[root_build.to_string()],
+                catalog_toml: Some(catalog)
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn server_runtime_jar_filter_handles_versions_and_own_names() {
+        assert!(is_server_runtime_jar("nukkit-mot-1.26.70", "Foo", "Foo"));
+        assert!(is_server_runtime_jar("PowerNukkitX-1.6.0", "Foo", "Foo"));
+        assert!(is_server_runtime_jar("Lumi-1.6.10", "Foo", "Foo"));
+        assert!(is_server_runtime_jar("nukkit_1.15.1", "Foo", "Foo"));
+
+        // 插件/仓库自身同名时豁免
+        assert!(!is_server_runtime_jar("nukkit-mot", "nukkit-mot", "Foo"));
+        assert!(!is_server_runtime_jar(
+            "nukkit-mot-1.26.70",
+            "Foo",
+            "nukkit-mot"
+        ));
+
+        // 字母后缀的插件名不误伤
+        assert!(!is_server_runtime_jar("nukkit-helper-1.0", "Foo", "Foo"));
+        assert!(!is_server_runtime_jar("lumi-plugin", "Foo", "Foo"));
+
+        // 带版本号本体不应压过插件本体成为 primary
+        let release = release_with_assets(
+            "1.0",
+            &[("Foo-1.0.jar", 1000), ("nukkit-mot-1.26.70.jar", 50000)],
+        );
+        let files = release_version_files(
+            &release,
+            &JarContext {
+                plugin_name: "Foo",
+                repo_name: "Foo",
+                manifest_path: "src/main/resources/plugin.yml",
+                targets: &["nkmot".to_string()],
+                is_multi_module: false,
+            },
+        );
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].filename, "Foo-1.0.jar");
+        assert!(files[0].primary);
+    }
+
+    #[test]
+    fn powernukkit_jars_are_not_matched_as_nkx_target() {
+        assert!(!jar_matches_target("Foo-PowerNukkitX-1.0", "nkx"));
+        assert!(!jar_matches_target("Foo-PowerNukkit-1.0", "nkx"));
+        assert!(jar_matches_target("Foo-PowerNukkitX-1.0", "pnx"));
+        assert!(jar_matches_target("Foo-PowerNukkit-1.0", "pnx"));
+        assert!(jar_matches_target("ShitBotNukkit-1.0", "nkx"));
+    }
+
+    #[test]
+    fn catalog_accessor_method_suffixes_are_stripped_when_matching_aliases() {
+        let catalog = r#"
+            [libraries]
+            mot = "com.nukkit-mot:nukkit-mot:1.26.70"
+            bukkit = "org.bukkit:bukkit:1.20-R0.1"
+        "#;
+
+        let mot_targets = resolve_module_targets(TargetInputs {
+            topics: &["nukkit-plugin".to_string()],
+            is_submodule: true,
+            manifest_paths: &["plugin-mot/src/main/resources/plugin.yml".to_string()],
+            module_builds: &["compileOnly(libs.mot.get())".to_string()],
+            root_builds: &["compileOnly \"cn.nukkit:nukkit:1.0\"".to_string()],
+            catalog_toml: Some(catalog),
+        })
+        .expect("libs.mot.get() should resolve catalog alias");
+        assert_eq!(mot_targets.targets, vec!["nkmot"]);
+
+        assert!(
+            resolve_module_targets(TargetInputs {
+                topics: &["nukkit-plugin".to_string()],
+                is_submodule: true,
+                manifest_paths: &["plugin-bukkit/src/main/resources/plugin.yml".to_string()],
+                module_builds: &["compileOnly(libs.bukkit.orNull)".to_string()],
+                root_builds: &["compileOnly \"cn.nukkit:nukkit:1.0\"".to_string()],
+                catalog_toml: Some(catalog)
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn concatenated_plugin_and_platform_jar_passes_module_gate() {
+        let release = release_with_assets("1.0", &[("MyPluginNukkit-1.0.jar", 1000)]);
+        let manifest = "nukkit/src/main/resources/plugin.yml";
+        let targets = ["nkmot".to_string()];
+
+        let files = release_version_files(
+            &release,
+            &JarContext {
+                plugin_name: "MyPlugin",
+                repo_name: "MyPlugin",
+                manifest_path: manifest,
+                targets: &targets,
+                is_multi_module: true,
+            },
+        );
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].filename, "MyPluginNukkit-1.0.jar");
+        assert!(files[0].primary);
+
+        let build = motci_build(
+            "https://motci.cn/job/x",
+            &[("MyPluginNukkit-1.0.jar", "a/")],
+        );
+        let snapshot = compose_motci_snapshot(
+            &build,
+            &JarContext {
+                plugin_name: "MyPlugin",
+                repo_name: "MyPlugin",
+                manifest_path: manifest,
+                targets: &targets,
+                is_multi_module: true,
+            },
+        )
+        .expect("ci snapshot matched by plugin name with platform suffix");
+        assert_eq!(snapshot.files[0].filename, "MyPluginNukkit-1.0.jar");
+
+        // 非平台词后缀的同前缀产物(FooBar)不应被 Foo 模块认领
+        let sibling = release_with_assets("1.0", &[("FooBar-1.0.jar", 1000)]);
+        assert!(
+            release_version_files(
+                &sibling,
+                &JarContext {
+                    plugin_name: "Foo",
+                    repo_name: "Repo",
+                    manifest_path: "plugin-foo/src/main/resources/plugin.yml",
+                    targets: &["nkmot".to_string()],
+                    is_multi_module: true
+                }
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn short_module_directory_jar_passes_module_gate() {
+        // 模块目录 `mot` 长度 <4,产物名以目录名开头而非插件名 NGifts
+        let manifest = "mot/src/main/resources/plugin.yml";
+        let targets = ["nkmot".to_string()];
+        let release = release_with_assets("1.3.0", &[("mot-1.3.0.jar", 1000)]);
+
+        let files = release_version_files(
+            &release,
+            &JarContext {
+                plugin_name: "NGifts",
+                repo_name: "NGifts",
+                manifest_path: manifest,
+                targets: &targets,
+                is_multi_module: true,
+            },
+        );
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].filename, "mot-1.3.0.jar");
+        assert!(files[0].primary);
+
+        let build = motci_build("https://motci.cn/job/m", &[("mot-1.3.0.jar", "a/")]);
+        let snapshot = compose_motci_snapshot(
+            &build,
+            &JarContext {
+                plugin_name: "NGifts",
+                repo_name: "NGifts",
+                manifest_path: manifest,
+                targets: &targets,
+                is_multi_module: true,
+            },
+        )
+        .expect("ci snapshot for short module directory jar");
+        assert_eq!(snapshot.files[0].filename, "mot-1.3.0.jar");
+
+        // 长度 >=4 的模块目录仍不放宽,避免 `api` 模块乱认 `Foo-api` 伴随包
+        let api_release = release_with_assets("1.0", &[("api-1.0.jar", 1000)]);
+        assert!(
+            release_version_files(
+                &api_release,
+                &JarContext {
+                    plugin_name: "Foo",
+                    repo_name: "Repo",
+                    manifest_path: "nukkit-api/src/main/resources/plugin.yml",
+                    targets: &targets,
+                    is_multi_module: true
+                }
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn nukkit_yml_descriptor_does_not_override_foreign_only_module_deps() {
+        let manifest = ["bukkit/src/main/resources/nukkit.yml".to_string()];
+        let root_build = "subprojects { dependencies { compileOnly 'cn.nukkit:nukkit:1.0' } }";
+
+        // 通用 nukkit.yml 不应让声明了 Bukkit 依赖且无 Nukkit 构建依赖的子模块变成 Nukkit 插件
+        assert!(
+            resolve_module_targets(TargetInputs {
+                topics: &["nukkit-plugin".to_string()],
+                is_submodule: true,
+                manifest_paths: &manifest,
+                module_builds: &["compileOnly 'org.bukkit:bukkit:1.20-R0.1'".to_string()],
+                root_builds: &[root_build.to_string()],
+                catalog_toml: None
+            })
+            .is_err()
+        );
+
+        // powernukkitx.yml 是 PNX 专属强信号,不被通用 Bukkit 依赖声明抹掉
+        let pnx_manifest = ["bukkit/src/main/resources/powernukkitx.yml".to_string()];
+        let pnx = resolve_module_targets(TargetInputs {
+            topics: &[],
+            is_submodule: true,
+            manifest_paths: &pnx_manifest,
+            module_builds: &["compileOnly 'org.bukkit:bukkit:1.20-R0.1'".to_string()],
+            root_builds: &[],
+            catalog_toml: None,
+        })
+        .expect("pnx manifest keeps pnx target");
+        assert_eq!(pnx.targets, vec!["pnx"]);
+
+        // 本地 jar 间接依赖导致模块自身检测不到 Nukkit 时,仍可回退根构建脚本
+        let local_jar = resolve_module_targets(TargetInputs {
+            topics: &[],
+            is_submodule: true,
+            manifest_paths: &["nukkit/src/main/resources/plugin.yml".to_string()],
+            module_builds: &["compileOnly files('libs/custom-nukkit.jar')".to_string()],
+            root_builds: &[root_build.to_string()],
+            catalog_toml: None,
+        })
+        .expect("local jar dependency falls back to root build");
+        assert_eq!(local_jar.targets, vec!["nkx", "nkmot"]);
+    }
+
+    #[test]
+    fn catalog_bundles_quoted_and_camel_case_accessors_are_resolved() {
+        let catalog = r#"
+            [libraries]
+            nukkit-mot = "com.nukkit-mot:nukkit-mot:1.26.70"
+            lumi-api = { group = "com.koshakmine", name = "Lumi", version = "1.6.10" }
+            bukkit = "org.bukkit:bukkit:1.20-R0.1"
+
+            [bundles]
+            mot-suite = ["nukkit-mot"]
+            lumi = ["lumi-api"]
+            bukkit-only = ["bukkit"]
+        "#;
+        let manifest = ["plugin-mot/src/main/resources/plugin.yml".to_string()];
+        let topics = vec!["nukkit-plugin".to_string()];
+        let root_build = "dependencies { compileOnly 'cn.nukkit:nukkit:1.0' }".to_string();
+
+        for build_snippet in [
+            "compileOnly(libs.nukkitMot)",        // 驼峰访问器对应 nukkit-mot 别名
+            "compileOnly(libs.\"nukkit-mot\")",   // 双引号访问器
+            "compileOnly(libs.'nukkit-mot')",     // 单引号访问器
+            "compileOnly(libs.bundles.motSuite)", // bundles 驼峰访问器
+            "compileOnly(libs.bundles.\"mot-suite\")", // bundles 引号访问器
+            "// compileOnly 'org.bukkit:bukkit:1.20'\ncompileOnly(libs.mot)", // 注释中的依赖不计
+        ] {
+            // 被注释掉的 Bukkit 依赖不计入模块证据
+            let build = if build_snippet.starts_with("//") {
+                format!("{}\ncompileOnly(libs.nukkitMot)", build_snippet)
+            } else {
+                build_snippet.to_string()
+            };
+            let detected = resolve_module_targets(TargetInputs {
+                topics: &topics,
+                is_submodule: true,
+                manifest_paths: &manifest,
+                module_builds: &[build],
+                root_builds: std::slice::from_ref(&root_build),
+                catalog_toml: Some(catalog),
+            })
+            .unwrap_or_else(|_| panic!("should resolve targets for {build_snippet}"));
+            assert_eq!(
+                detected.targets,
+                vec!["nkmot"],
+                "unexpected targets for {build_snippet}"
+            );
+        }
+
+        let lumi = resolve_module_targets(TargetInputs {
+            topics: &topics,
+            is_submodule: true,
+            manifest_paths: &["plugin-lumi/src/main/resources/plugin.yml".to_string()],
+            module_builds: &["compileOnly(libs.bundles.lumi)".to_string()],
+            root_builds: &[],
+            catalog_toml: Some(catalog),
+        })
+        .expect("bundle resolves lumi library");
+        assert_eq!(lumi.targets, vec!["lumi"]);
+
+        // 通过 bundle 引用纯 Bukkit 库时同样触发 foreign-only 排除
+        assert!(
+            resolve_module_targets(TargetInputs {
+                topics: &topics,
+                is_submodule: true,
+                manifest_paths: &["plugin-bukkit/src/main/resources/plugin.yml".to_string()],
+                module_builds: &["compileOnly(libs.bundles.bukkitOnly)".to_string()],
+                root_builds: &[root_build],
+                catalog_toml: Some(catalog)
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn foreign_only_skip_requires_unambiguous_runtime_dependencies() {
+        let manifest = ["test/src/main/resources/plugin.yml".to_string()];
+        let resolve = |builds: &[String]| {
+            resolve_module_targets(TargetInputs {
+                topics: &[],
+                is_submodule: true,
+                manifest_paths: &manifest,
+                module_builds: builds,
+                root_builds: &[],
+                catalog_toml: None,
+            })
+        };
+        let bukkit = "compileOnly 'org.bukkit:bukkit:1.20-R0.1'".to_string();
+        assert_eq!(
+            resolve(std::slice::from_ref(&bukkit)).unwrap_err(),
+            MissingTarget::ForeignRuntime
+        );
+        let pom = "<dependency><groupId>org.spigotmc</groupId>
+                   <artifactId>spigot-api</artifactId><scope>provided</scope></dependency>";
+        assert_eq!(
+            resolve(&[pom.into()]).unwrap_err(),
+            MissingTarget::ForeignRuntime
+        );
+        let mixed =
+            resolve(&[bukkit.clone(), "compileOnly 'cn.nukkit:nukkit:1.0'".into()]).unwrap();
+        assert_eq!(mixed.targets, ["nkx", "nkmot"]);
+
+        for builds in [
+            vec!["// compileOnly 'io.papermc:paper-api:1.20'".into()],
+            vec![
+                "compileOnly files('libs/nukkit.jar')\n// deps".into(),
+                "val helper = \"paper-api\"".into(),
+            ],
+            vec!["compileOnly project(\":core\")\nval repo = \"io.papermc\"".into()],
+            vec!["maven { url = 'https://repo.waterdog.dev/releases' }".into()],
+            vec![bukkit, "compileOnly files('libs/custom.jar')".into()],
+        ] {
+            assert_eq!(
+                resolve(&builds).unwrap_err(),
+                MissingTarget::InsufficientEvidence
+            );
+        }
+    }
+
+    #[test]
+    fn non_root_release_fallback_filters_other_target_variants() {
+        let release = release_with_assets(
+            "1.3.0",
+            &[
+                ("NGifts-1.3.0-Lumi.jar", 78647),
+                ("NGifts-1.3.0-NukkitMOT.jar", 75179),
+                ("NGifts-1.3.0.jar", 70000),
+            ],
+        );
+
+        let mot_files = release_version_files(
+            &release,
+            &JarContext {
+                plugin_name: "NGifts",
+                repo_name: "NGifts",
+                manifest_path: "plugin-mot/src/main/resources/plugin.yml",
+                targets: &["nkmot".to_string()],
+                is_multi_module: true,
+            },
+        );
+        let mot_names: Vec<&str> = mot_files.iter().map(|f| f.filename.as_str()).collect();
+        assert_eq!(
+            mot_names,
+            vec!["NGifts-1.3.0-NukkitMOT.jar", "NGifts-1.3.0.jar"]
+        );
+        assert!(mot_files[0].primary);
+
+        let lumi_files = release_version_files(
+            &release,
+            &JarContext {
+                plugin_name: "NGifts",
+                repo_name: "NGifts",
+                manifest_path: "plugin-lumi/src/main/resources/plugin.yml",
+                targets: &["lumi".to_string()],
+                is_multi_module: true,
+            },
+        );
+        let lumi_names: Vec<&str> = lumi_files.iter().map(|f| f.filename.as_str()).collect();
+        assert_eq!(
+            lumi_names,
+            vec!["NGifts-1.3.0-Lumi.jar", "NGifts-1.3.0.jar"]
+        );
+        assert!(lumi_files[0].primary);
+    }
+
+    #[test]
+    fn motci_root_module_matches_concatenated_platform_suffix_jar() {
+        let build = motci_build(
+            "https://motci.cn/job/root",
+            &[(
+                "MyPluginNukkit-1.0.jar",
+                "build/libs/MyPluginNukkit-1.0.jar",
+            )],
+        );
+        let snapshot = compose_motci_snapshot(
+            &build,
+            &JarContext {
+                plugin_name: "MyPlugin",
+                repo_name: "MyPluginRepo",
+                manifest_path: "src/main/resources/plugin.yml",
+                targets: &["nkmot".to_string()],
+                is_multi_module: true,
+            },
+        )
+        .expect("root module CI snapshot with concatenated platform word");
+        assert_eq!(snapshot.files.len(), 1);
+        assert_eq!(snapshot.files[0].filename, "MyPluginNukkit-1.0.jar");
+    }
+
+    #[test]
+    fn server_runtime_jar_filter_handles_nukkit_mot_underscore_names() {
+        assert!(is_server_runtime_jar("nukkit_mot-1.26.70", "Foo", "Foo"));
+        assert!(!is_server_runtime_jar(
+            "nukkit_mot-1.26.70",
+            "nukkit_mot",
+            "Foo"
+        ));
+
+        let release = release_with_assets(
+            "1.0",
+            &[("nukkit_mot-1.26.70.jar", 50000), ("Foo-1.0.jar", 1000)],
+        );
+        let files = release_version_files(
+            &release,
+            &JarContext {
+                plugin_name: "Foo",
+                repo_name: "Foo",
+                manifest_path: "src/main/resources/plugin.yml",
+                targets: &["nkmot".to_string()],
+                is_multi_module: false,
+            },
+        );
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].filename, "Foo-1.0.jar");
+        assert!(files[0].primary);
+    }
+
+    fn repository_build<'a>(
+        repo: &'a Repository,
+        read_file: &'a dyn Fn(&str) -> Result<String, String>,
+    ) -> super::RepositoryBuild<'a> {
+        super::RepositoryBuild {
+            repo,
+            updating: None,
+            context: super::PostProcessContext {
+                owner: "owner",
+                repo: "repo",
+                branch: "main",
+            },
+            read_file,
+            is_multi_module: true,
+            tree: vec![],
+            releases: vec![],
+            readme: String::new(),
+            license: Default::default(),
+            contributors: vec![],
+            icon_url: String::new(),
+            gallery: vec![],
+            categories: vec![],
+        }
+    }
+
+    #[test]
+    fn discovery_and_update_skip_unreadable_siblings_without_runtime_evidence() {
+        let repo = repo_with_dates("", "");
+        let reads = std::cell::RefCell::new(Vec::new());
+        let read_file = |path: &str| {
+            reads.borrow_mut().push(path.to_owned());
+            match path {
+                "game/src/main/resources/nukkit.yml" => {
+                    Ok("name: Game\nversion: '1'\nmain: test.Game".into())
+                }
+                _ => Err("not found".into()),
+            }
+        };
+        let mut data = repository_build(&repo, &read_file);
+        let game = "game/src/main/resources/nukkit.yml";
+        let old = existing_plugin("game/src/main/resources/plugin.yml");
+        for updating in [None, Some(&old)] {
+            data.updating = updating;
+            let mut result = super::BuildResult::default();
+            for path in [game, "other/src/main/resources/plugin.yml"] {
+                super::build_module(&data, &[path.into()], &mut result).unwrap();
+            }
+            assert_eq!(result.plugins.len(), 1);
+            assert_eq!(result.plugins[0].id, "owner/repo--game");
+            assert_eq!(result.plugins[0].manifest_path, game);
+            assert!(result.unresolved_manifests.is_empty());
+            assert_eq!(reads.take(), [game]);
+        }
+    }
+
+    #[test]
+    fn update_reads_only_the_stored_modules_build_and_manifest() {
+        let repo = repo_with_dates("", "");
+        let old = existing_plugin("game/src/main/resources/plugin.yml");
+        let reads = std::cell::RefCell::new(Vec::new());
+        let read_file = |path: &str| {
+            reads.borrow_mut().push(path.to_owned());
+            match path {
+                "game/build.gradle" => Ok("compileOnly 'cn.nukkit:nukkit:1'".into()),
+                "game/src/main/resources/plugin.yml" => {
+                    Ok("name: Game\nversion: '1'\nmain: test.Game".into())
+                }
+                _ => Err("not found".into()),
+            }
+        };
+        let mut data = repository_build(&repo, &read_file);
+        data.updating = Some(&old);
+        data.tree = ["other/build.gradle", "game/build.gradle"]
+            .into_iter()
+            .map(|path| GitTreeEntry {
+                path: path.into(),
+                entry_type: "blob".into(),
+                sha: String::new(),
+                size: None,
+            })
+            .collect();
+        let mut result = super::BuildResult::default();
+        for path in ["other/src/main/resources/plugin.yml", &old.manifest_path] {
+            super::build_module(&data, &[path.into()], &mut result).unwrap();
+        }
+        assert_eq!(result.plugins.len(), 1);
+        assert_eq!(result.plugins[0].id, old.id);
+        assert_eq!(result.plugins[0].targets, ["nkx", "nkmot"]);
+        assert_eq!(
+            reads.into_inner(),
+            ["game/build.gradle", &old.manifest_path]
+        );
+    }
+
+    #[test]
+    fn only_valid_manifests_without_runtime_evidence_can_be_retained() {
+        let repo = repo_with_dates("", "");
+        let mut data = repository_build(&repo, &|path| match path {
+            "src/main/java/example/Test.java" => {
+                Ok("package example; public class Test extends PluginBase {}".into())
+            }
+            "broken/src/main/resources/plugin.yml" => Ok("name: missing-main".into()),
+            "valid/src/main/resources/plugin.yml" => {
+                Ok("name: Foo\nversion: '1'\nmain: example.Foo".into())
+            }
+            _ => Err("not found".into()),
+        });
+        let mut result = super::BuildResult::default();
+        let records = [
+            "src/main/java/example/Test.java",
+            "broken/src/main/resources/plugin.yml",
+            "valid/src/main/resources/plugin.yml",
+        ]
+        .map(existing_plugin);
+        for old in &records {
+            data.updating = Some(old);
+            super::build_module(&data, std::slice::from_ref(&old.manifest_path), &mut result)
+                .unwrap();
+        }
+        assert!(result.plugins.is_empty());
+        assert_eq!(
+            result.unresolved_manifests,
+            ["valid/src/main/resources/plugin.yml"]
+        );
+        let missing = existing_plugin("src/main/resources/plugin.yml");
+        data.updating = Some(&missing);
+        assert!(
+            super::build_module(
+                &data,
+                &["src/main/resources/plugin.yml".into()],
+                &mut result
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn maven_description_quotes_do_not_activate_commented_dependencies() {
+        let pom = r#"<project>
+            <description>Owner's tools</description>
+            <!-- <dependency><groupId>org.spigotmc</groupId>
+                 <artifactId>spigot-api</artifactId></dependency> -->
+            </project>"#;
+        let detected = resolve_module_targets(TargetInputs {
+            topics: &[],
+            is_submodule: true,
+            manifest_paths: &["game/src/main/resources/plugin.yml".into()],
+            module_builds: &[pom.into()],
+            root_builds: &["<project><groupId>cn.nukkit</groupId></project>".into()],
+            catalog_toml: None,
+        })
+        .unwrap();
+        assert_eq!(detected.targets, ["nkx", "nkmot"]);
+    }
+
+    #[test]
+    fn gradle_constraints_do_not_override_inherited_runtime() {
+        let build = r#"dependencies {
+            constraints {
+                implementation("org.spigotmc:spigot-api:1.20") { because("align } versions") }
+                compileOnly(libs.bukkit)
+            }
+            implementation(project(":shared"))
+        }"#;
+        let detected = resolve_module_targets(TargetInputs {
+            topics: &[],
+            is_submodule: true,
+            manifest_paths: &["game/src/main/resources/plugin.yml".into()],
+            module_builds: &[build.into()],
+            root_builds: &[
+                "subprojects { dependencies { compileOnly('cn.nukkit:nukkit:1') } }".into(),
+            ],
+            catalog_toml: Some("[libraries]\nbukkit = 'org.bukkit:bukkit:1'"),
+        })
+        .unwrap();
+        assert_eq!(detected.targets, ["nkx", "nkmot"]);
+    }
+
+    #[test]
+    fn exclusions_and_config_strings_allow_inherited_nukkit() {
+        let parent = "subprojects { dependencies { compileOnly(\"cn.nukkit:nukkit:1.0\") } }";
+        for script in [
+            r#"configurations.all { exclude(group = "org.bukkit", module = "bukkit") }"#,
+            r#"val example = "org.spigotmc:spigot-api:1.20""#,
+            "def example = '''\ncompileOnly('org.bukkit:bukkit:1')\n'''",
+            r#"val example = """
+                dependencies { implementation("org.spigotmc:spigot-api:1") }
+            """"#,
+            r#"def example = "dependencies { compileOnly 'org.bukkit:bukkit:1' }""#,
+            "compileOnly(group = \"org.bukkit\", name = bukkit)",
+            "compileOnly group: 'org.bukkit', name: 'bukkit' + '-annotations'",
+            "add('testImplementation', 'org.spigotmc:spigot-api:1')",
+            "compileOnly group: 'org.bukkit', name: 'shared'\nimplementation group: 'local', name: 'bukkit'",
+            r#"configurations.all { exclude(group = libs.bukkit.get().group) }"#,
+            r#"implementation("org.example:shared:1") { exclude(group = "io.papermc") }"#,
+            "<dependency><groupId>org.example</groupId><artifactId>shared</artifactId>
+             <exclusions><exclusion><groupId>org.bukkit</groupId><artifactId>bukkit</artifactId>
+             </exclusion></exclusions></dependency>",
+        ] {
+            let detected = resolve_module_targets(TargetInputs {
+                topics: &[],
+                is_submodule: true,
+                manifest_paths: &["game/src/main/resources/plugin.yml".into()],
+                module_builds: &[script.into()],
+                root_builds: &[parent.into()],
+                catalog_toml: Some("[libraries]\nbukkit = \"org.bukkit:bukkit:1.20\""),
+            })
+            .unwrap_or_else(|_| panic!("lost inherited targets for {script}"));
+            assert_eq!(detected.targets, ["nkx", "nkmot"]);
+        }
+    }
+
+    #[test]
+    fn only_active_runtime_dependencies_count() {
+        for comment in [
+            "// compileOnly 'cn.nukkit:nukkit:1.0'\n",
+            "/* compileOnly(\"org.powernukkitx:powernukkitx:1\") */",
+            "<!-- <groupId>cn.nukkit</groupId> -->",
+            "exclude(\"META-INF/*\") // cn.nukkit\n",
+        ] {
+            let script = format!("{comment}compileOnly 'org.spigotmc:spigot-api:1.20'");
+            let detected = resolve_module_targets(TargetInputs {
+                topics: &[],
+                is_submodule: true,
+                manifest_paths: &["bukkit/src/main/resources/plugin.yml".into()],
+                module_builds: &[script],
+                root_builds: &[],
+                catalog_toml: None,
+            });
+            assert_eq!(
+                detected.unwrap_err(),
+                MissingTarget::ForeignRuntime,
+                "{comment}"
+            );
+        }
+    }
+
+    #[test]
+    fn comments_do_not_supply_root_or_inherited_targets() {
+        for is_submodule in [false, true] {
+            let result = resolve_module_targets(TargetInputs {
+                topics: &[],
+                is_submodule,
+                manifest_paths: &["example/src/main/resources/plugin.yml".into()],
+                module_builds: &[],
+                root_builds: &["<!-- <groupId>cn.nukkit</groupId> -->".into()],
+                catalog_toml: Some("# mot = 'com.nukkit-mot:nukkit-mot:1'"),
+            });
+            assert_eq!(result.unwrap_err(), MissingTarget::InsufficientEvidence);
+        }
+    }
+
+    #[test]
+    fn maven_runtime_fields_can_be_reordered_but_must_share_a_dependency() {
+        let group = "<groupId>org.spigotmc</groupId>";
+        let artifact = "<artifactId>spigot-api</artifactId>";
+        let direct = format!("<dependency>{artifact}<scope>provided</scope>{group}</dependency>");
+        let resolve = |body: &str| {
+            resolve_module_targets(TargetInputs {
+                topics: &[],
+                is_submodule: true,
+                manifest_paths: &["game/src/main/resources/plugin.yml".into()],
+                module_builds: &[format!("<project>{body}</project>")],
+                root_builds: &["<project><groupId>cn.nukkit</groupId></project>".into()],
+                catalog_toml: None,
+            })
+        };
+        let deps = format!("<dependencies>{direct}</dependencies>");
+        assert_eq!(resolve(&deps).unwrap_err(), MissingTarget::ForeignRuntime);
+        for body in [
+            format!("<dependencyManagement>{deps}</dependencyManagement>"),
+            format!("<build><plugins><plugin>{deps}</plugin></plugins></build>"),
+            deps.replace("provided", "test"),
+            format!("<dependencies><dependency>{group}<artifactId>shared</artifactId></dependency>
+                 <dependency>{artifact}<groupId>custom</groupId></dependency></dependencies>"),
+            format!("<dependencies><dependency><exclusions><exclusion>{group}{artifact}</exclusion>
+                 </exclusions><groupId>custom</groupId><artifactId>shared</artifactId></dependency></dependencies>"),
+        ] {
+            assert_eq!(resolve(&body).unwrap().targets, ["nkx", "nkmot"], "{body}");
+        }
+    }
+
+    #[test]
+    fn gradle_map_and_add_dependencies_prevent_sibling_runtime_fallback() {
+        for script in [
+            "compileOnly group: 'org.spigotmc', name: 'spigot-api', version: '1.20'",
+            r#"compileOnly("""org.spigotmc:spigot-api:1.20""")"#,
+            "implementation group: 'other', name: 'shared'\n    compileOnly group: 'org.bukkit',\n name: 'bukkit'",
+            r#"compileOnly(name = "spigot-api", group = "org.spigotmc", version = "1.20")"#,
+            r#"add("compileOnly", "dev.waterdog.waterdogpe:waterdog:2.0.3")"#,
+            "add('implementation', libs.bukkit)",
+        ] {
+            let result = resolve_module_targets(TargetInputs {
+                topics: &[],
+                is_submodule: true,
+                manifest_paths: &["proxy/src/main/resources/plugin.yml".into()],
+                module_builds: &[format!("dependencies {{ {script} }}")],
+                root_builds: &[
+                    "project(':game') { dependencies { compileOnly 'cn.nukkit:nukkit:1' } }".into(),
+                ],
+                catalog_toml: Some("[libraries]\nbukkit = 'org.bukkit:bukkit:1'"),
+            });
+            assert_eq!(
+                result.unwrap_err(),
+                MissingTarget::ForeignRuntime,
+                "{script}"
+            );
+        }
+    }
+
+    #[test]
+    fn waterdog_runtime_with_shared_project_is_still_foreign() {
+        let scripts = [
+            "compileOnly 'dev.waterdog.waterdogpe:waterdog:2.0.3'\nimplementation project(':yrdatabase-api')".into()
+        ];
+        let detected = resolve_module_targets(TargetInputs {
+            topics: &["nukkit-plugin".into()],
+            is_submodule: true,
+            manifest_paths: &["yrdatabase-waterdog/src/main/resources/plugin.yml".into()],
+            module_builds: &scripts,
+            root_builds: &["compileOnly 'cn.nukkit:nukkit:1.0'".into()],
+            catalog_toml: None,
+        });
+        assert_eq!(detected.unwrap_err(), MissingTarget::ForeignRuntime);
+    }
+
+    #[test]
+    fn release_fallback_only_scores_the_owning_plugin() {
+        let release = release_with_assets("v1", &[("Foo-1.jar", 10), ("Bar-NukkitMOT-1.jar", 20)]);
+        let files = release_version_files(
+            &release,
+            &JarContext {
+                plugin_name: "Foo",
+                repo_name: "Suite",
+                manifest_path: "plugin-foo/src/main/resources/plugin.yml",
+                targets: &["nkmot".into()],
+                is_multi_module: true,
+            },
+        );
+        assert_eq!(files[0].filename, "Foo-1.jar");
+        assert!(files[0].primary);
+        assert_eq!(files.len(), 1);
+    }
+
+    #[test]
+    fn filtered_variant_cannot_claim_an_unrelated_release() {
+        let release = release_with_assets("v1", &[("Foo-Lumi-1.jar", 10), ("Bar-1.jar", 20)]);
+        let files = release_version_files(
+            &release,
+            &JarContext {
+                plugin_name: "Foo",
+                repo_name: "Suite",
+                manifest_path: "plugin-foo/src/main/resources/plugin.yml",
+                targets: &["nkmot".into()],
+                is_multi_module: true,
+            },
+        );
+        assert!(files.is_empty());
+    }
+
+    #[test]
+    fn motci_fallback_rejects_other_runtime_even_when_concatenated() {
+        for filename in ["NGiftsLumi-1.3.0.jar", "NGifts-1.3.0-Lumi.jar"] {
+            let build = motci_build(
+                "https://motci.cn/job/NGifts/",
+                &[(filename, "plugin-lumi/")],
+            );
+            let snapshot = compose_motci_snapshot(
+                &build,
+                &JarContext {
+                    plugin_name: "NGifts",
+                    repo_name: "NGifts",
+                    manifest_path: "plugin-mot/src/main/resources/plugin.yml",
+                    targets: &["nkmot".into()],
+                    is_multi_module: true,
+                },
+            );
+            assert!(snapshot.is_none(), "{filename}");
+        }
+    }
+
+    #[test]
+    fn release_and_motci_exclude_waterdog_artifacts() {
+        let nukkit = "JOOQConnector-Nukkit-1.0.2.jar";
+        let waterdog = "JOOQConnector-WaterdogPE-1.0.2.jar";
+        let release = release_with_assets("1.0.2", &[(nukkit, 10), (waterdog, 20)]);
+        let build = motci_build(
+            "https://motci.cn/job/JOOQ/",
+            &[(nukkit, "nk/"), (waterdog, "wd/")],
+        );
+        let context = JarContext {
+            plugin_name: "JOOQConnector",
+            repo_name: "JOOQConnector-Hikari",
+            manifest_path: "plugin-nukkit/src/main/resources/plugin.yml",
+            targets: &["nkx".into(), "nkmot".into()],
+            is_multi_module: true,
+        };
+        let files = release_version_files(&release, &context);
+        let snapshot = compose_motci_snapshot(&build, &context).unwrap();
+        for jars in [files, snapshot.files] {
+            assert_eq!(jars.len(), 1);
+            assert_eq!(jars[0].filename, nukkit);
+        }
+    }
+
+    #[test]
+    fn nukkit_directory_prefers_its_own_mot_build_in_releases_and_ci() {
+        let context = JarContext {
+            plugin_name: "Game",
+            repo_name: "Suite",
+            manifest_path: "nukkit/src/main/resources/plugin.yml",
+            targets: &["nkmot".into()],
+            is_multi_module: true,
+        };
+        let mot = "Game-Nukkit-MOT-1.jar";
+        let generic = "Game-Nukkit-1.jar";
+        let other = "Bar-Nukkit-1.jar";
+        let repo = "Suite-Nukkit-MOT-1.jar";
+        let plain = "Game-1.jar";
+        for (assets, expected) in [
+            (vec![mot, generic], vec![mot, generic]),
+            (vec![generic, mot], vec![mot, generic]),
+            (vec![other, mot], vec![mot]),
+            (vec![mot, other], vec![mot]),
+            (vec![repo], vec![repo]),
+            (vec![plain, mot], vec![mot, plain]),
+            (vec![repo, mot], vec![mot]),
+            (vec![repo, plain], vec![plain]),
+            (vec![other, "Game-NK-MOT-1.jar"], vec!["Game-NK-MOT-1.jar"]),
+            (vec!["Suite-Other-Nukkit-MOT-1.jar"], vec![]),
+            (
+                vec!["Suite-1.0-Nukkit-MOT.jar"],
+                vec!["Suite-1.0-Nukkit-MOT.jar"],
+            ),
+            (vec!["Bar-Nukkit-MOT-1.jar"], vec![]),
+        ] {
+            let release =
+                release_with_assets("1", &assets.iter().map(|&f| (f, 1)).collect::<Vec<_>>());
+            let build = motci_build(
+                "https://motci.cn/job/Suite/",
+                &assets.iter().map(|&f| (f, f)).collect::<Vec<_>>(),
+            );
+            let files = release_version_files(&release, &context);
+            let ci = compose_motci_snapshot(&build, &context)
+                .map(|v| v.files)
+                .unwrap_or_default();
+            for jars in [files, ci] {
+                let names: Vec<_> = jars.iter().map(|f| f.filename.as_str()).collect();
+                assert_eq!(names, expected, "{assets:?}");
+                assert!(jars.iter().enumerate().all(|(i, f)| f.primary == (i == 0)));
+            }
+        }
+    }
+
+    #[test]
+    fn nk_mot_is_not_an_nkx_primary_candidate() {
+        let mot = "ViaBedrockDetect-1.0.0-NK-MOT.jar";
+        let nk = "ViaBedrockDetect-1.0.0-NK.jar";
+        let release = release_with_assets("1.0.0", &[(mot, 10), (nk, 20)]);
+        let files = release_version_files(
+            &release,
+            &JarContext {
+                plugin_name: "ViaBedrockDetect",
+                repo_name: "ViaBedrockDetect",
+                manifest_path: "Nukkit/src/main/resources/plugin.yml",
+                targets: &["nkx".into(), "nkmot".into()],
+                is_multi_module: true,
+            },
+        );
+        assert_eq!(files[0].filename, nk);
+        assert!(files[0].primary);
+        assert!(jar_matches_target(mot, "nkmot"));
+        assert!(!jar_matches_target(mot, "nkx"));
+    }
+
+    #[test]
+    fn explicit_mot_directory_prefers_nk_mot_over_shared_nkx_target() {
+        let mot = "ViaBedrockDetect-1.0.0-NK-MOT.jar";
+        let nk = "ViaBedrockDetect-1.0.0-NK.jar";
+        let context = JarContext {
+            plugin_name: "ViaBedrockDetect",
+            repo_name: "ViaBedrockDetect",
+            manifest_path: "Nukkit-MOT/src/main/resources/plugin.yml",
+            targets: &["nkx".into(), "nkmot".into()],
+            is_multi_module: true,
+        };
+        let release =
+            release_with_assets("1.0.0", &[("Other-NK-MOT.jar", 30), (nk, 20), (mot, 10)]);
+        let files = release_version_files(&release, &context);
+        assert_eq!(files[0].filename, mot);
+        assert_eq!(files.len(), 2);
+        let ci = motci_build("https://motci.cn/job/via/", &[(nk, "nk/"), (mot, "mot/")]);
+        let snapshot = compose_motci_snapshot(&ci, &context).unwrap();
+        assert_eq!(snapshot.files[0].filename, mot);
+    }
+
+    #[test]
+    fn nested_module_includes_intermediate_parent_build_files() {
+        let paths: Vec<GitTreeEntry> = [
+            "platforms/nukkit/build.gradle",
+            "platforms/build.gradle",
+            "build.gradle",
+            "gradle/libs.versions.toml",
+            "other/build.gradle",
+        ]
+        .into_iter()
+        .map(|path| GitTreeEntry {
+            path: path.to_string(),
+            entry_type: "blob".to_string(),
+            sha: String::new(),
+            size: None,
+        })
+        .collect();
+
+        let found = find_build_file_paths(&paths, "platforms/nukkit/src/main/resources/plugin.yml");
+        assert!(found.contains(&"platforms/nukkit/build.gradle"));
+        assert!(found.contains(&"platforms/build.gradle"));
+        assert!(found.contains(&"build.gradle"));
+        assert!(!found.contains(&"other/build.gradle"));
     }
 }

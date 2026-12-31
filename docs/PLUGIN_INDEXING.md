@@ -163,6 +163,19 @@ Examples:
 - Single-module repository: `cooldev/myplugin-repo`
 - Multi-module repository: `cooldev/myplugin-repo--modules-economy`
 
+For non-root modules, NukkitHub checks the module's build script and the version
+catalog libraries or bundles it references. If the runtime is unclear, it also
+checks parent and root build scripts. Repository topics apply to the root module.
+
+Comments and dependency exclusions do not establish a dependency on another
+platform. If a module declares only a Bukkit, Spigot or WaterdogPE runtime,
+referencing a shared subproject or adding a generic `nukkit.yml` does not qualify
+it for indexing. A PowerNukkitX-specific manifest can still identify a PNX plugin.
+
+During updates, NukkitHub keeps the previous entry when the manifest is valid but
+the runtime is unclear. Removing the only `@PluginMeta` annotation removes the
+entry even if the Java file remains.
+
 ## Versions And Downloads
 
 Your repository can be indexed without a GitHub Release, but a plugin with no
@@ -190,10 +203,16 @@ Additionally, if the repository has a job on [motci.cn](https://motci.cn)
 successful build as one extra snapshot version, named `ci-{build}` and flagged
 as a prerelease. The download links point to the Jenkins build artifacts.
 
-In multi-module repositories, a CI artifact is attached only to the module
-whose directory name (or target runtime) matches the artifact filename. If the
-artifact name carries no module marker, the plugin name and repository name are
-used as a fallback.
+Release and CI downloads exclude server launchers and JARs for other platforms
+such as WaterdogPE. In multi-module repositories, NukkitHub filters incompatible
+runtime variants before matching each JAR to a module. For example, a Lumi build
+cannot supply a Nukkit-MOT module's download.
+
+Name your JARs after the module directory or the plugin. NukkitHub prefers the
+directory identifier and falls back to the plugin name. The root module can also
+use the repository name. Only matching JARs compete for the primary download.
+If no compatible JAR matches, that version is skipped for the module. For a
+single module in a subdirectory, release JARs can also use the repository name.
 
 ## Programmatic Access (Public API)
 

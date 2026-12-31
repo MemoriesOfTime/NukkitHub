@@ -1,6 +1,6 @@
 use super::builder::{
-    BuildOptions, TREE_TRUNCATED, build_plugins_from_nukkit_with_tree_options,
-    find_plugin_manifest_paths, release_has_module_files,
+    BuildOptions, BuildResult, JarContext, TREE_TRUNCATED, build_plugins,
+    find_plugin_manifest_paths, release_version_files,
 };
 use super::discover::fork_has_own_versions;
 use crate::github::client;
@@ -92,21 +92,49 @@ enum UpdateStatus {
     Deleted,
 }
 
+fn select_rebuilt_plugin(old: &Plugin, result: BuildResult) -> Result<Plugin, UpdateStatus> {
+    if let Some(plugin) = result.plugins.into_iter().find(|p| p.id == old.id) {
+        return Ok(plugin);
+    }
+    if result.unresolved_manifests.contains(&old.manifest_path) {
+        debug!(id = %old.id, "Manifest valid but runtime unknown, keeping previous record");
+        return Err(UpdateStatus::Unchanged);
+    }
+    debug!(id = %old.id, "Plugin no longer in repo, marking deleted");
+    Err(UpdateStatus::Deleted)
+}
+
+fn rebuild_plugins(
+    plugin: &Plugin,
+    repo: &crate::github::Repository,
+) -> Result<BuildResult, String> {
+    let (owner, name) = repo
+        .full_name
+        .split_once('/')
+        .ok_or("invalid repository name")?;
+    let branch = repo.default_branch.as_deref().unwrap_or("main");
+    let tree = client()
+        .get_tree(owner, name, branch)
+        .map_err(|e| format!("Failed to get tree: {e}"))?;
+    if tree.truncated {
+        return Err(TREE_TRUNCATED.to_string());
+    }
+    let paths = manifest_paths_for_update(&tree.tree, &plugin.manifest_path);
+    let options = BuildOptions {
+        prefetched_tree: Some(tree.tree),
+        updating: Some(plugin),
+    };
+    build_plugins(repo, &paths, options)
+}
+
 fn update_plugin(plugin: &Plugin, force: bool) -> Result<UpdateStatus, String> {
-    // Parse GitHub URL to extract owner and repo
-    let (owner, repo_name) =
-        if let Some(url_path) = plugin.source.strip_prefix("https://github.com/") {
-            match url_path.split_once('/') {
-                Some((o, r)) => (o, r),
-                None => return Ok(UpdateStatus::Unchanged),
-            }
-        } else {
-            // Fallback for non-URL format (e.g., "owner/repo")
-            match plugin.source.split_once('/') {
-                Some((o, r)) => (o, r),
-                None => return Ok(UpdateStatus::Unchanged),
-            }
-        };
+    let path = plugin
+        .source
+        .strip_prefix("https://github.com/")
+        .unwrap_or(&plugin.source);
+    let Some((owner, repo_name)) = path.split_once('/') else {
+        return Ok(UpdateStatus::Unchanged);
+    };
 
     let repo = match client().get_repository(owner, repo_name) {
         Ok(r) => r,
@@ -134,65 +162,26 @@ fn update_plugin(plugin: &Plugin, force: bool) -> Result<UpdateStatus, String> {
         return Ok(UpdateStatus::Deleted);
     }
 
-    // Find plugin manifests in repository
-    let tree = match crate::github::client().get_tree(
-        owner,
-        repo_name,
-        &repo
-            .default_branch
-            .clone()
-            .unwrap_or_else(|| "main".to_string()),
-    ) {
-        Ok(t) if t.truncated => {
-            warn!(id = %plugin.id, "Tree truncated by GitHub, keeping previous record");
-            return Ok(UpdateStatus::Unchanged);
-        }
-        Ok(t) => t.tree,
-        Err(e) => {
-            return Err(format!("Failed to get tree: {}", e));
-        }
-    };
-
-    let manifest_paths = manifest_paths_for_update(&tree, &plugin.manifest_path);
-    if manifest_paths.is_empty() {
-        debug!(id = %plugin.id, "No plugin manifest found in tree, marking deleted");
-        return Ok(UpdateStatus::Deleted);
-    }
-
-    // 读取失败现在会以 Err 返回,不会把瞬态问题当成模块删除。
-    let new_plugins = match build_plugins_from_nukkit_with_tree_options(
-        &repo,
-        &manifest_paths,
-        Some(tree),
-        BuildOptions::without_ai_categories(),
-    ) {
-        Ok(plugins) => plugins,
+    let result = match rebuild_plugins(plugin, &repo) {
+        Ok(result) => result,
         Err(e) if e == TREE_TRUNCATED => {
             warn!(id = %plugin.id, "Tree truncated by GitHub, keeping previous record");
             return Ok(UpdateStatus::Unchanged);
         }
         Err(e) => return Err(e),
     };
-
-    let new_plugin = new_plugins.into_iter().find(|p| p.id == plugin.id);
-
-    let mut new_plugin = match new_plugin {
-        Some(p) => p,
-        None => {
-            debug!(id = %plugin.id, "Plugin no longer in repo, marking deleted");
-            return Ok(UpdateStatus::Deleted);
-        }
+    let mut new_plugin = match select_rebuilt_plugin(plugin, result) {
+        Ok(plugin) => plugin,
+        Err(status) => return Ok(status),
     };
 
     merge_preserved_fields(plugin, &mut new_plugin);
     merge_gallery_created(plugin, &mut new_plugin);
     merge_preserved_categories(plugin, &mut new_plugin);
 
-    // 版本终审。两条破坏性路径都要求"确认"而非"缺失":
-    // - 新空旧有:复查确认版本真消失了才放行清空,否则沿用盘上旧版本
-    // - fork 双空:向 GitHub 确认 fork 确无自身 release 才删除
+    // 暂时缺少版本时沿用旧数据，清空版本或删除 fork 前需再次确认。
     if new_plugin.versions.is_empty() && !plugin.versions.is_empty() {
-        if versions_gone_confirmed(plugin, owner, repo_name) {
+        if versions_gone_confirmed(&new_plugin, owner, repo_name) {
             debug!(id = %plugin.id, "Versions gone, downgrading to pending");
         } else {
             keep_last_known_versions(plugin, &mut new_plugin);
@@ -250,21 +239,21 @@ fn keep_last_known_versions(old: &Plugin, new_plugin: &mut Plugin) {
 /// 复查版本是否真的消失。成功响应有 ETag 缓存(builder 刚查过则为零成本),
 /// 仅当 motci 索引加载正常(否则 motci-only 插件的快照消失无法区分故障与
 /// 真没版本)且查询成功、所有 release 对本模块都不产出可安装文件才确认。
-fn versions_gone_confirmed(plugin: &Plugin, owner: &str, repo_name: &str) -> bool {
+fn versions_gone_confirmed(new_plugin: &Plugin, owner: &str, repo_name: &str) -> bool {
     if !crate::jenkins::jenkins_index().loaded() {
         return false;
     }
+    let context = JarContext {
+        plugin_name: &new_plugin.name,
+        repo_name,
+        manifest_path: &new_plugin.manifest_path,
+        targets: &new_plugin.targets,
+        is_multi_module: new_plugin.id != format!("{owner}/{repo_name}"),
+    };
     match client().get_releases(owner, repo_name) {
-        Ok(releases) => releases.iter().all(|release| {
-            release.draft
-                || !release_has_module_files(
-                    release,
-                    &plugin.name,
-                    repo_name,
-                    &plugin.manifest_path,
-                    &plugin.targets,
-                )
-        }),
+        Ok(releases) => releases
+            .iter()
+            .all(|release| release.draft || release_version_files(release, &context).is_empty()),
         Err(_) => false,
     }
 }
@@ -371,9 +360,9 @@ fn versions_changed(old: &[crate::plugin::Version], new: &[crate::plugin::Versio
 #[cfg(test)]
 mod tests {
     use super::{
-        PendingDecision, UpdateStatus, is_missing_repo_error, keep_last_known_versions,
-        manifest_paths_for_update, merge_preserved_categories, plugin_changed, resolve_pending,
-        should_mark_update_processed,
+        BuildResult, PendingDecision, UpdateStatus, is_missing_repo_error,
+        keep_last_known_versions, manifest_paths_for_update, merge_preserved_categories,
+        plugin_changed, resolve_pending, select_rebuilt_plugin, should_mark_update_processed,
     };
     use crate::github::GitTreeEntry;
     use crate::plugin::{GalleryItem, Plugin};
@@ -612,5 +601,60 @@ mod tests {
         assert!(is_missing_repo_error("HTTP status 404"));
         assert!(is_missing_repo_error("not found"));
         assert!(!is_missing_repo_error("HTTP status 500"));
+    }
+
+    #[test]
+    fn removed_plugin_meta_does_not_keep_the_old_download() {
+        let mut old = plugin_with_state(false, 1);
+        old.manifest_path = "src/main/java/example/Test.java".into();
+        let tree = tree_with_paths(&[&old.manifest_path]);
+        let paths = manifest_paths_for_update(&tree, &old.manifest_path);
+        let java = "package example; public class Test extends PluginBase {}";
+        assert!(crate::nukkit::parse_plugin_meta(java, &paths[0]).is_none());
+        assert!(matches!(
+            select_rebuilt_plugin(&old, BuildResult::default()),
+            Err(UpdateStatus::Deleted)
+        ));
+    }
+
+    #[test]
+    fn unbuilt_plugin_retained_only_when_not_id_migration() {
+        let mut old = plugin_with_updated_at(1_612_325_106);
+        old.id = "owner/repo--bukkit".to_string();
+        old.manifest_path = "bukkit/src/main/resources/plugin.yml".to_string();
+
+        let unresolved = BuildResult {
+            plugins: vec![],
+            unresolved_manifests: vec![old.manifest_path.clone()],
+        };
+        assert!(matches!(
+            select_rebuilt_plugin(&old, unresolved),
+            Err(UpdateStatus::Unchanged)
+        ));
+
+        let mut migrated = old.clone();
+        migrated.id = "owner/repo--bukkit-plugin".to_string();
+        let rebuilt = BuildResult {
+            plugins: vec![migrated],
+            unresolved_manifests: vec![],
+        };
+        assert!(matches!(
+            select_rebuilt_plugin(&old, rebuilt),
+            Err(UpdateStatus::Deleted)
+        ));
+
+        // 明确排除、清单消失或无效时都没有可保留的清单。
+        assert!(matches!(
+            select_rebuilt_plugin(&old, BuildResult::default()),
+            Err(UpdateStatus::Deleted)
+        ));
+        let other = BuildResult {
+            plugins: vec![],
+            unresolved_manifests: vec!["other/src/main/resources/plugin.yml".into()],
+        };
+        assert!(matches!(
+            select_rebuilt_plugin(&old, other),
+            Err(UpdateStatus::Deleted)
+        ));
     }
 }

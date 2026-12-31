@@ -163,6 +163,17 @@ softdepend: []
 - 单模块仓库：`cooldev/myplugin-repo`
 - 多模块仓库：`cooldev/myplugin-repo--modules-economy`
 
+对于非根模块，NukkitHub 优先检查模块自身的构建脚本及其引用的 version catalog
+库或 bundle。无法确定运行时时，再检查父级和根目录的构建脚本。仓库级运行时
+topic 仅适用于根模块。
+
+注释和依赖排除规则不会被当作其他平台的依赖声明。如果模块只声明了 Bukkit、
+Spigot 或 WaterdogPE 运行时依赖，即使引用共享子工程或带有通用的 `nukkit.yml`，
+也不会被收录。带有 PowerNukkitX 专属清单的模块仍可作为 PNX 插件收录。
+
+更新时，如果清单有效但无法确定运行时，NukkitHub 会保留旧条目。如果唯一的清单是
+`@PluginMeta` 注解，移除注解后，即使 Java 文件仍在，对应条目也会被移除。
+
 ## 版本与下载
 
 你的仓库即使没有 GitHub Release 也可以被收录，但完全没有任何可安装
@@ -188,8 +199,14 @@ Jenkins）上有任务，NukkitHub 会把最新一次成功构建作为额外的
 版本附加进来，命名为 `ci-{build}` 并标记为预发布。下载链接指向
 Jenkins 构建产物。
 
-在多模块仓库中，CI 产物只会附加到目录名（或目标运行时）与产物文件名匹配的
-那个模块；产物名不含模块标识时，回退到插件名与仓库名匹配。
+Release 和 CI 下载都会排除服务端本体以及 WaterdogPE 等其他平台的 JAR。
+在多模块仓库中，NukkitHub 会先过滤不兼容的运行时变体，再逐个匹配 JAR 的归属。
+例如，标注为 Lumi 的构建不会成为 Nukkit-MOT 模块的下载项。
+
+建议使用模块目录名或插件名为 JAR 命名。NukkitHub 优先匹配模块目录标识，
+没有匹配项时再按插件名查找。根模块还可以使用仓库名。只有匹配的 JAR 才能成为
+主下载文件。如果没有兼容且匹配的 JAR，该模块会跳过此版本。对于清单位于子目录的
+单模块仓库，Release 中的 JAR 也可以使用仓库名。
 
 ## 编程访问（公开 API）
 
